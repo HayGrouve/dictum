@@ -272,7 +272,11 @@ impl Rewrite for Claude {
             .context("request to the Anthropic API failed")?;
         // Reading the body to the end is what returns the connection to the pool.
         response.body_mut().with_config().limit(1 << 16).read_to_vec()?;
-        Ok(())
+        match response.status().as_u16() {
+            200 => Ok(()),
+            // Connected all the same; the rewrite will report what is wrong.
+            status => bail!("API error {status}"),
+        }
     }
 }
 

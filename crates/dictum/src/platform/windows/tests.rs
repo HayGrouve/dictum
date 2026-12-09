@@ -349,9 +349,10 @@ fn background_save_renders_delayed_formats() {
     assert_eq!(clipboard::read_text(owner).as_deref(), Some("rendered on request"));
 }
 
+const CF_DIB: u32 = 8;
+
 /// The clipboard holds `dib` as CF_DIB, byte for byte.
 fn assert_screenshot_intact(owner: HWND, dib: &[u8], after: &str) {
-    const CF_DIB: u32 = 8;
     let now = clipboard::read_format(owner, CF_DIB).unwrap_or_else(|| panic!("{after}: no CF_DIB"));
     // GlobalSize may round the allocation up; everything we put in must be there unchanged.
     assert!(now.len() >= dib.len(), "{after}: {} of {} bytes", now.len(), dib.len());
@@ -361,7 +362,6 @@ fn assert_screenshot_intact(owner: HWND, dib: &[u8], after: &str) {
 
 #[test]
 fn paste_with_a_screenshot_on_the_clipboard() {
-    const CF_DIB: u32 = 8;
     let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     let _watchdog = Watchdog::new("paste_with_a_screenshot");
     let ui = create_ui(false, false).unwrap();
@@ -400,7 +400,7 @@ fn paste_with_a_screenshot_on_the_clipboard() {
     eprintln!(
         "TIMING (33 MB screenshot on the clipboard): save {save:.0?}, restore {restore:.0?}; \
          paste until read: {fresh:.0?} saving then, {reused:.0?} with the snapshot \
-         (before this change the paste also waited 30 ms + the restore)"
+         (the 30 ms margin and the restore happen after the paste returns)"
     );
 }
 

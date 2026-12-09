@@ -130,7 +130,7 @@ part is left to transcribe at release. See
 Audio never leaves the machine and is never written to disk. Dictated text is never logged.
 The one exception is the optional polish hotkey: its dictations' text (never audio) is sent to
 Anthropic's API, along with your `vocabulary` and `instructions`. To save time, a polished
-dictation also connects to the API as it starts (an empty request with just your key). Without
+dictation also connects to the API shortly after it starts (an empty request with just your key). Without
 `[polish]` set up, nothing is sent anywhere.
 When pasting, your previous clipboard contents (all formats) are put back and the dictated text
 stays out of clipboard history: Windows is told to exclude it from clipboard history and cloud
