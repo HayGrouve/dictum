@@ -67,8 +67,15 @@ struct Pending {
     _provider: Retained<TextProvider>,
 }
 
+/// A copy taken in the background before the paste, and the change count it is of.
+struct Snapshot {
+    saved: Items,
+    change_count: isize,
+}
+
 thread_local! {
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+    static SNAPSHOT: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
 }
 
 fn general() -> Retained<NSPasteboard> {
@@ -107,10 +114,32 @@ fn save(pasteboard: &NSPasteboard) -> Items {
         .collect()
 }
 
-/// Saves the pasteboard and offers `text` in its place.
+/// Saves the pasteboard ahead of a paste; [`save_and_offer`] uses it if the pasteboard hasn't
+/// changed by then. `keep` says whether it is still wanted once saved.
+pub fn snapshot(keep: impl FnOnce() -> bool) {
+    let pasteboard = general();
+    let change_count = pasteboard.changeCount();
+    let started = Instant::now();
+    let saved = save(&pasteboard);
+    if pasteboard.changeCount() == change_count && keep() {
+        log::debug!("pasteboard saved ahead of the paste in {:.0?}", started.elapsed());
+        SNAPSHOT.with(|s| *s.borrow_mut() = Some(Snapshot { saved, change_count }));
+    }
+}
+
+/// Drops the snapshot, if any.
+pub fn discard_snapshot() {
+    SNAPSHOT.with(|s| s.borrow_mut().take());
+}
+
+/// Saves the pasteboard (or takes the snapshot of it, if still current) and offers `text` in its
+/// place.
 pub fn save_and_offer(text: &str) -> Result<()> {
     let pasteboard = general();
-    let saved = save(&pasteboard);
+    let saved = match SNAPSHOT.with(|s| s.borrow_mut().take()) {
+        Some(snapshot) if snapshot.change_count == pasteboard.changeCount() => snapshot.saved,
+        _ => save(&pasteboard),
+    };
     pasteboard.clearContents();
     let provider = TextProvider::new(text);
     let item = NSPasteboardItem::new();
@@ -140,7 +169,7 @@ pub fn wait_consumed(timeout: Duration) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(1));
     }
     true
 }

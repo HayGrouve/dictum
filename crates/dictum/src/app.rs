@@ -15,7 +15,7 @@ use dictum_engine::model::PARAKEET_TDT_V3_INT8;
 use dictum_engine::{Parakeet, Vad};
 
 use crate::audio::Mic;
-use crate::config::{Bindings, Config};
+use crate::config::{Bindings, Config, InsertMethod};
 use crate::hotkey::{Action, Hotkey, Style};
 use crate::indicator::Phase;
 use crate::paths::Paths;
@@ -197,6 +197,7 @@ pub fn run() -> Result<()> {
                     }
                 } else {
                     log::info!("nothing recognised");
+                    platform::discard_clipboard_snapshot();
                 }
                 board.update(|s| s.pending = s.pending.saturating_sub(1));
             }
@@ -448,6 +449,9 @@ impl Controller {
                 self.mode = Mode::Holding { since: Instant::now() };
                 self.board.update(|s| s.recording = true);
                 self.ui.cue(Cue::Start);
+                if self.config.insert_method == InsertMethod::Paste && self.config.restore_clipboard {
+                    platform::snapshot_clipboard(&self.ui);
+                }
             }
             Err(e) => {
                 log::error!("cannot record: {e:#}");
@@ -492,10 +496,12 @@ impl Controller {
                 log::info!("recorded {:.1}s{kind}", recorded.as_secs_f64());
             }
             Ok(Stopped::NoSpeech) => {
+                platform::discard_clipboard_snapshot();
                 self.ui.cue(Cue::Cancel);
                 log::info!("recorded {:.1}s{kind} without speech", recorded.as_secs_f64());
             }
             Err(e) => {
+                platform::discard_clipboard_snapshot();
                 self.ui.cue(Cue::Error);
                 log::error!("failed to finish recording: {e:#}");
             }
@@ -508,6 +514,7 @@ impl Controller {
     fn discard(&mut self) {
         self.mic.stop();
         self.dictation.cancel();
+        platform::discard_clipboard_snapshot();
         self.mode = Mode::Idle;
         self.board.update(|s| {
             s.recording = false;
