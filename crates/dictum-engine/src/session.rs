@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use ort::environment::Environment;
 use ort::session::Session;
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
 
 use crate::Device;
 
@@ -30,6 +30,10 @@ pub(crate) enum Source<'a> {
 pub(crate) fn build(source: Source<'_>, threads: usize, device: Device) -> Result<Session> {
     let built: ort::Result<Session> = (|| {
         let mut builder = Session::builder(environment()?)?
+            // ort defaults to automatic EP selection, which on macOS always adds CoreML, even for
+            // CPU sessions: ~3x the memory and slow, shape-dependent recompiles. Accelerators are
+            // only used when requested below; explicitly registered EPs take precedence anyway.
+            .with_auto_device(AutoDevicePolicy::PreferCPU)?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_inter_threads(1)?;
         if threads > 0 {
