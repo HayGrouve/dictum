@@ -392,7 +392,8 @@ impl Controller {
                     log::warn!("hotkey {} no longer held but no release seen; stopping", self.hotkey());
                     released_since = None;
                     self.ui.reset_hotkey();
-                    self.on_action(Action::Stop);
+                    // Released (at the latest) when first seen up: latency counts from there.
+                    self.stop(since);
                 }
             } else {
                 released_since = None;
@@ -432,7 +433,7 @@ impl Controller {
                     self.ui.cue(Cue::Lock);
                 }
             }
-            Action::Stop => self.stop(),
+            Action::Stop => self.stop(Instant::now()),
             Action::Cancel => {
                 if self.dictation.is_recording() {
                     self.discard();
@@ -477,11 +478,11 @@ impl Controller {
         }
     }
 
-    fn stop(&mut self) {
+    /// Ends the recording; the hotkey was released at `released`.
+    fn stop(&mut self, released: Instant) {
         if !self.dictation.is_recording() {
             return;
         }
-        let released = Instant::now();
         if let Mode::Holding { since } = self.mode
             && since.elapsed() < MIN_HOLD
         {

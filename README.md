@@ -110,8 +110,8 @@ clock with real transcription times):
 | Accuracy (LibriSpeech dev-clean sample + JFK) | **2.5 % WER** |
 | Speed (4 vCPU slice of a Ryzen 5 5600G, WSL) | **~19× faster than real time** on CPU (11 s of speech → 0.57 s) |
 | Speed (GitHub's Windows runner, only 2 vCPUs) | ~6× faster than real time (11 s → 1.9 s) |
-| Text ready after you release the key, typical dictation | **≈ 0 ms** if you pause for a second first; **≈ 0.2–0.3 s** if you let go 250–400 ms after the last word (speculation starts ~150–250 ms after it) |
-| 150 s continuous dictation | split at pauses and transcribed while you talk; ≈ 0 ms left at release, 3.1 % WER |
+| Text ready after you release the key (13 dictations per case; two runs on the machine above) | Pause for a second first: **≈ 0 ms** (median; max 0.56 s). Let go 150–400 ms after the last word: **median 0.22–0.38 s**, max 0.45–0.9 s (0.39–0.54 s median in the same runs when speculation waited for a 0.45 s pause). One more short sentence after a 0.3 s breath: median 0.40–0.62 s, max up to 1.1 s. Times scale with transcription speed and vary between runs; one run on a busy machine measured median 0.42 s, mean 0.52 s, max 1.1 s at +250 ms |
+| 150 s continuous dictation | split at pauses and transcribed while you talk; ≈ 0 ms left at release, 2.5 % WER |
 
 Inference speed scales with physical cores (ONNX Runtime uses one thread per core by default;
 override with `threads`). Speculation makes it matter little for typical dictation: the text is
@@ -121,8 +121,9 @@ How: the model stays loaded and warmed up; the microphone stream stays open but 
 starting costs milliseconds and Windows doesn't show the mic as in use); Silero VAD trims silence
 and finds pauses; each pause (from ~150–250 ms after the last word) triggers a speculative
 transcription whose result is reused if you release without saying more, and cancelled
-mid-inference if you keep talking. If you say more after a long pause (≥ 0.45 s), only that last
-part is left to transcribe at release. See
+mid-inference if you keep talking (in a long stretch of speech, a short pause counts only once a
+quarter more has been said since the last one, so the extra work stays bounded). If you say more
+after a long pause (≥ 0.45 s), only that last part is left to transcribe at release. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Privacy

@@ -18,6 +18,12 @@ pub struct TextOptions {
 const FILLERS: &[&str] = &["um", "umm", "uh", "uhh", "uhm", "erm", "hmm", "mm"];
 
 /// Joins the transcripts of consecutive segments of one dictation.
+///
+/// Segments are cut at pauses and the model ends each one like a sentence. When the next one
+/// carries on with a word that does not start a sentence ("and", "of", "which", ...), the
+/// speaker only paused mid-sentence, so that period goes: before "and"/"or" it becomes the comma
+/// the model writes there when it hears the whole sentence. Lowercase alone proves nothing: the
+/// model also starts real sentences in lowercase ("he said", "nor is it").
 pub fn join_segments<I: IntoIterator<Item = String>>(parts: I) -> String {
     let mut out = String::new();
     for part in parts {
@@ -26,11 +32,58 @@ pub fn join_segments<I: IntoIterator<Item = String>>(parts: I) -> String {
             continue;
         }
         if !out.is_empty() {
+            if let Some(replacement) = period_from_the_cut(&out, part) {
+                out.pop();
+                out.push_str(replacement);
+            }
             out.push(' ');
         }
         out.push_str(part);
     }
     out
+}
+
+/// Lowercase words that continue a sentence rather than start one, and what replaces a period
+/// before them.
+const CONTINUATIONS: &[(&str, &str)] = &[
+    ("and", ","),
+    ("or", ","),
+    ("of", ""),
+    ("to", ""),
+    ("than", ""),
+    ("with", ""),
+    ("from", ""),
+    ("by", ""),
+    ("into", ""),
+    ("which", ""),
+    ("whom", ""),
+    ("whose", ""),
+];
+
+/// Abbreviations that end in a period in running text (lowercase, without the period).
+const ABBREVIATIONS: &[&str] = &[
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "mt", "vs", "etc", "inc", "ltd", "co", "corp", "no",
+    "nos", "vol", "fig", "approx", "dept", "est", "gen", "gov", "lt", "col", "sgt", "rev", "jan", "feb",
+    "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "cf", "al",
+];
+
+/// If `left` ends in a period that is only the model's guess at a sentence end (`right`
+/// continues the sentence), what to put in its place.
+fn period_from_the_cut(left: &str, right: &str) -> Option<&'static str> {
+    let first = right.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+    let &(_, replacement) = CONTINUATIONS.iter().find(|(word, _)| *word == first)?;
+    let before = left.strip_suffix('.')?;
+    if before.ends_with('.') {
+        return None; // an ellipsis
+    }
+    let word = before.rsplit(char::is_whitespace).next().unwrap_or_default();
+    let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+    // "U.S.", "e.g.", an initial ("J."), "Dr.": the period belongs to the word.
+    let abbreviation = word.is_empty()
+        || word.contains('.')
+        || (word.chars().count() == 1 && word.chars().all(char::is_alphabetic))
+        || ABBREVIATIONS.contains(&word.to_lowercase().as_str());
+    (!abbreviation).then_some(replacement)
 }
 
 pub fn process(text: &str, options: &TextOptions) -> String {
@@ -541,8 +594,47 @@ mod tests {
         assert_eq!(process("Аз аз искам това.", &o), "Аз искам това.");
     }
 
+    fn join(parts: &[&str]) -> String {
+        join_segments(parts.iter().map(|p| p.to_string()))
+    }
+
     #[test]
     fn joins_segments_with_single_spaces() {
         assert_eq!(join_segments(vec!["Hello.".into(), " ".into(), " world ".into()]), "Hello. world");
+    }
+
+    #[test]
+    fn a_period_at_a_mid_sentence_cut_goes() {
+        assert_eq!(
+            join(&["the middle classes.", "and we are glad."]),
+            "the middle classes, and we are glad."
+        );
+        assert_eq!(join(&["Coffee or tea.", "or water?"]), "Coffee or tea, or water?");
+        assert_eq!(join(&["a different quality.", "to mathematics."]), "a different quality to mathematics.");
+        assert_eq!(join(&["The parser.", "which we wrote."]), "The parser which we wrote.");
+        // Several cuts in a row.
+        assert_eq!(join(&["One.", "of two.", "and three."]), "One of two, and three.");
+    }
+
+    #[test]
+    fn real_sentence_ends_stay() {
+        // The model starts real sentences in lowercase too.
+        assert_eq!(join(&["his gospel.", "nor is he."]), "his gospel. nor is he.");
+        assert_eq!(join(&["his gospel.", "he tells us."]), "his gospel. he tells us.");
+        assert_eq!(join(&["Done.", "And then?"]), "Done. And then?");
+        assert_eq!(join(&["Is it?", "and why?"]), "Is it? and why?");
+        assert_eq!(join(&["Stop!", "and go."]), "Stop! and go.");
+        assert_eq!(join(&["no period", "and more"]), "no period and more");
+    }
+
+    #[test]
+    fn abbreviations_initials_and_ellipses_keep_their_periods() {
+        assert_eq!(join(&["We met Dr.", "and Mrs. Smith."]), "We met Dr. and Mrs. Smith.");
+        assert_eq!(join(&["Made in the U.S.", "and sold abroad."]), "Made in the U.S. and sold abroad.");
+        assert_eq!(join(&["Fruit, e.g.", "of the vine."]), "Fruit, e.g. of the vine.");
+        assert_eq!(join(&["Signed by John F.", "and witnessed."]), "Signed by John F. and witnessed.");
+        assert_eq!(join(&["pens, paper, etc.", "and so on."]), "pens, paper, etc. and so on.");
+        assert_eq!(join(&["Well...", "and then."]), "Well... and then.");
+        assert_eq!(join(&["Well…", "and then."]), "Well… and then.");
     }
 }

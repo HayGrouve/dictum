@@ -13,10 +13,11 @@ crates/
 | `parakeet.rs` | Parakeet TDT inference: `nemo128.onnx` (log-mel features) → FastConformer encoder (int8) → greedy TDT decoding with the joint `decoder_joint` model. `Interrupt` cancels an in-flight run (ONNX Runtime `RunOptions::terminate` + a flag checked between decoder steps). |
 | `boost.rs` | Vocabulary boosting. The user's terms are matched against the model's SentencePiece tokens (case-insensitive, every segmentation); during greedy decoding, tokens that start or continue a term get a logit bonus (12; halved for terms under 5 letters). It is all-or-nothing per term: when a boosted token changes the output, the decoder checkpoints and rolls back (boosting off for that step) unless the term is completed, so a half-forced term never leaves fragments. With a 40-term dev vocabulary the reference transcripts are unchanged (`vocabulary_does_not_change_ordinary_speech`). |
 | `vad.rs` | Silero VAD v6 (bundled, 2 MB); 32 ms windows with carried state. |
-| `segment.rs` | Turns a recording into segments: hysteresis on VAD probabilities, trimming with padding, `Pause` snapshots after 96 ms of silence (~150–250 ms after the last word, given Silero's lag), `LongPause` after 448 ms, and splits at pauses once a segment is ≥ 10 s. A segment is its speech plus fixed padding (silence past the recorded audio), identified by `SegmentKey` (that sample range), so its key does not depend on when the hotkey is released and the same speech is never transcribed twice. `finish` returns an `Ending`: the whole rest, plus the same speech cut at the last long pause followed by more speech (the part before keeps that pause's snapshot key). A blip after the last pause (the hotkey's click) is left out. |
+| `segment.rs` | Turns a recording into segments: hysteresis on VAD probabilities, trimming with padding, `Pause` snapshots after 96 ms of silence (~150–250 ms after the last word, given Silero's lag) once the segment's speech has grown by 25 % since the last reported pause (so transcribing each snapshot adds up to at most ~5× the segment), `LongPause` after 448 ms (always reported), and splits at pauses once a segment is ≥ 10 s. A segment is its speech plus fixed padding (silence past the recorded audio), identified by `SegmentKey` (that sample range), so its key does not depend on when the hotkey is released and the same speech is never transcribed twice. `finish` returns an `Ending`: the whole rest, plus the same speech cut at the last long pause followed by more speech (the part before keeps that pause's snapshot key). A blip after the last pause (the hotkey's click) is left out. |
+| `speculation.rs` | `Speculator`: from the segmenter's events, which speculative transcriptions to run, which to keep whatever comes next, and the final segments at the release. Shared by `pipeline.rs` and the latency test, which replays it on a virtual clock against a baseline config. |
 | `resample.rs` | Streaming Kaiser-windowed sinc resampler (polyphase table, exact integer positions) from the device rate to 16 kHz. |
 | `vocab.rs` | SentencePiece detokenisation. |
-| `text.rs` | Deterministic clean-up: filler removal, voice commands, vocabulary spelling (terms written as listed, split/joined words and one-letter misses in long terms corrected), personal dictionary. No LLM — microseconds, no network. |
+| `text.rs` | Deterministic clean-up: filler removal, voice commands, vocabulary spelling (terms written as listed, split/joined words and one-letter misses in long terms corrected), personal dictionary. `join_segments` drops the period the model puts at the end of a segment when the next one continues the sentence: a comma before "and"/"or" (what the model writes there in the uncut fixtures), nothing before "of", "to", "with", "which"… — unless the period belongs to an abbreviation, an initial or an ellipsis. No LLM — microseconds, no network. |
 | `model.rs` | Pinned model manifest (sizes + SHA-256) and a resumable, verifying downloader. |
 
 Why Parakeet TDT on ONNX Runtime: best accuracy/speed trade-off for local dictation on CPUs
@@ -35,15 +36,20 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
 
 - **`hotkey.rs`** — platform-independent state machine: hold-to-talk, hands-free lock, cancel,
   "this was another shortcut" (another key within 300 ms → abort), resync after missed key-ups.
-- **`pipeline.rs`** — `Dictation` (controller side) and `Worker` (engine side). Speculation
-  protocol: every pause sends `Speculate{generation}`; any later job that makes it useless bumps
-  the generation (`SpecControl::supersede`), which skips it if queued or interrupts it if
-  running, unless an early segment will reuse it (`SpecControl::keep`). The worker keeps every
-  speculative transcript of the session by key, and `Segment`/`Finish` jobs reuse them when keys
-  match. At the release the controller takes the `Ending`'s cut when the part before the long
-  pause is already speculated (or under way), so only the part after it is transcribed.
-  `Finish` carries the release `Instant`: `Done.latency` is release → text ready, and the output
-  log says whether a speculation was reused.
+- **`pipeline.rs`** — `Dictation` (controller side) and `Worker` (engine side), applying the
+  engine's `Speculator` steps. Speculation protocol: every pause sends `Speculate{generation}`;
+  any later job that makes it useless bumps the generation (`SpecControl::supersede`), which
+  skips it if queued or interrupts it if running, unless something is sure to reuse it
+  (`SpecControl::keep`): an early segment with its key, or the part before a long pause, which
+  the ending can be cut at whatever is said next. `SpecControl` also holds the speculative
+  transcripts by key (one store for both sides) until the next early segment, after which none
+  can match; empty ones (the model sometimes returns nothing for cut-off audio) are not kept.
+  `Segment`/`Finish` jobs reuse them when keys match. At the release the controller takes the
+  `Ending`'s cut when the part before the long pause is speculated (done, kept or under way), so
+  only the part after it is transcribed; if that speculation came to nothing, `Finish`
+  transcribes the two parts rejoined. `Finish` carries the release `Instant`: `Done.latency` is
+  release → text ready (after a missed key-up, from when the key was first seen up, at most one
+  ~100 ms poll after the real release), and the output log says whether a speculation was reused.
 - **`polish.rs`** — the optional second hotkey's rewrite: the Messages API called with `ureq`
   (Claude Haiku, thinking off), instructions for clean coding prompts, and checks that reject
   empty or runaway answers. `Polisher::start` runs a request on its own thread; the worker starts

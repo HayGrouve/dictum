@@ -34,6 +34,11 @@ pub struct SegmenterConfig {
     /// probability stays up for 50–140 ms after the last word, so this fires about 150–250 ms
     /// after it, before most people let go of the hotkey.
     pub pause_ms: u32,
+    /// ...once the speech in the current segment has grown by at least this many percent since
+    /// the last pause reported in it. Every pause means transcribing the whole segment again;
+    /// this keeps the total a small multiple of the segment's length (5× at 25%) however often
+    /// the speaker pauses. Long pauses are always reported.
+    pub pause_growth_pct: u32,
     /// Silence after which a pause counts as long ([`SegmentEvent::LongPause`]); speech after a
     /// long pause can be cut off at the end of the recording (see [`Ending::cut`]).
     pub long_pause_ms: u32,
@@ -55,6 +60,7 @@ impl Default for SegmenterConfig {
             pad_before_ms: 300,
             pad_after_ms: 400,
             pause_ms: 96,
+            pause_growth_pct: 25,
             long_pause_ms: 448,
             min_segment_ms: 10_000,
             split_silence_ms: 600,
@@ -86,6 +92,16 @@ pub enum SegmentEvent {
 pub struct FinalSegment {
     pub key: SegmentKey,
     pub audio: Vec<f32>,
+}
+
+impl FinalSegment {
+    /// The two parts of an [`Ending`] cut at a pause, put back together.
+    pub fn rejoin(before: &FinalSegment, after: &FinalSegment) -> FinalSegment {
+        let head = (after.key.start - before.key.start).min(before.audio.len());
+        let mut audio = before.audio[..head].to_vec();
+        audio.extend_from_slice(&after.audio);
+        FinalSegment { key: SegmentKey { start: before.key.start, end: after.key.end }, audio }
+    }
 }
 
 /// What is left of a recording when it ends.
@@ -142,6 +158,8 @@ pub struct Segmenter {
     probs: Vec<f32>,
     in_speech: bool,
     silence_run: usize,
+    /// A pause was reported in the current run of silence.
+    paused: bool,
     speech_windows: usize,
     any_speech: bool,
     /// Pauses reported for the current segment, oldest first.
@@ -159,6 +177,7 @@ impl Segmenter {
             probs: Vec::new(),
             in_speech: false,
             silence_run: 0,
+            paused: false,
             speech_windows: 0,
             any_speech: false,
             pauses: Vec::new(),
@@ -194,11 +213,15 @@ impl Segmenter {
                     events.push(SegmentEvent::Segment(segment));
                 }
             }
-            Some(Decision::Pause) => {
+            Some(Decision::Pause { long }) => {
+                self.paused = true;
                 let speech_end = self.probs.len() - self.silence_run;
                 if let Some(snapshot) = self.snapshot() {
                     self.pauses.push(PausePoint { key: snapshot.key, speech_end });
                     events.push(SegmentEvent::Pause(snapshot));
+                    if long {
+                        events.push(SegmentEvent::LongPause(self.pauses[self.pauses.len() - 1].key));
+                    }
                 }
             }
             Some(Decision::LongPause) => {
@@ -235,8 +258,12 @@ impl Segmenter {
     /// Consumes the rest of the recording.
     fn take_ending(&mut self) -> Ending {
         let ending = self.ending();
-        let windows = self.probs.len();
-        self.split_off(windows);
+        self.offset += self.audio.len();
+        self.audio.clear();
+        self.probs.clear();
+        self.pauses.clear();
+        self.speech_windows = 0;
+        self.silence_run = 0;
         ending
     }
 
@@ -279,6 +306,7 @@ impl Segmenter {
         self.probs.push(p);
         if self.in_speech {
             self.silence_run = 0;
+            self.paused = false;
             self.speech_windows += 1;
             if self.speech_windows >= self.cfg.min_speech_windows {
                 self.any_speech = true;
@@ -297,11 +325,12 @@ impl Segmenter {
             let keep = self.pad_after_windows().min(self.silence_run);
             return Some(Decision::Cut(windows - self.silence_run + keep));
         }
-        if has_speech && self.silence_run == to_windows(self.cfg.pause_ms) {
-            return Some(Decision::Pause);
+        if has_speech && self.silence_run == to_windows(self.cfg.pause_ms) && self.grown_since_last_pause() {
+            return Some(Decision::Pause { long: false });
         }
         if has_speech && self.silence_run == to_windows(self.cfg.long_pause_ms) {
-            return Some(Decision::LongPause);
+            // In a long segment this is the first the pause is reported.
+            return Some(if self.paused { Decision::LongPause } else { Decision::Pause { long: true } });
         }
         if duration_ms >= self.cfg.max_segment_ms {
             // Nobody paused: cut at the least speech-like window of the last two seconds.
@@ -313,6 +342,13 @@ impl Segmenter {
             return Some(Decision::Cut(quietest + 1));
         }
         None
+    }
+
+    /// Whether the speech has grown by `pause_growth_pct` since the last pause reported.
+    fn grown_since_last_pause(&self) -> bool {
+        let speech_end = self.probs.len() - self.silence_run;
+        let growth = 100 + self.cfg.pause_growth_pct as usize;
+        self.pauses.last().is_none_or(|last| speech_end * 100 >= last.speech_end * growth)
     }
 
     /// Windows that hold the trailing padding.
@@ -371,8 +407,9 @@ impl Segmenter {
 enum Decision {
     /// Split the segment after this many windows.
     Cut(usize),
-    /// The speaker paused long enough for a meaningful snapshot.
-    Pause,
+    /// The speaker paused long enough for a meaningful snapshot (`long`: and it is a long
+    /// pause already).
+    Pause { long: bool },
     /// The pause has gone on for `long_pause_ms`.
     LongPause,
 }
@@ -456,10 +493,6 @@ mod tests {
 
     fn window_of(marker: f32) -> usize {
         marker as usize - 1
-    }
-
-    fn windows_for(ms: u32) -> usize {
-        (ms / MS_PER_WINDOW) as usize
     }
 
     fn keys(segments: &[FinalSegment]) -> Vec<SegmentKey> {
@@ -547,6 +580,22 @@ mod tests {
     }
 
     #[test]
+    fn a_short_pause_is_reported_once_the_speech_has_grown_enough() {
+        let cfg = SegmenterConfig::default();
+        assert_eq!(cfg.pause_growth_pct, 25);
+        let pause = to_windows(cfg.pause_ms);
+        // Speech ends after 40 windows, then 48 (+20%: not reported), then 74 (+85% since 40).
+        let r = run(cfg.clone(), &pattern(&[(40, 6), (2, 6), (20, 6)]));
+        assert_eq!(r.pause_at, vec![40 + pause - 1, 74 + pause - 1]);
+        assert!(r.long_pauses.is_empty());
+        // A long pause is reported however little was said since the last pause.
+        let long = to_windows(cfg.long_pause_ms);
+        let r = run(cfg.clone(), &pattern(&[(40, 6), (2, long + 2)]));
+        assert_eq!(r.pause_at, vec![40 + pause - 1, 48 + long - 1]);
+        assert_eq!(r.long_pauses, vec![r.pauses[1]], "the long pause is reported as both");
+    }
+
+    #[test]
     fn a_blip_after_a_pause_is_ignored() {
         // E.g. the hotkey's click right before the release.
         let mut probs = pattern(&[(40, 6)]);
@@ -569,7 +618,7 @@ mod tests {
         assert_eq!(before.key, r.pauses[0], "the part before the pause is the speculated snapshot");
         assert!(after.key.start >= 40 * VAD_WINDOW, "only what came after the pause");
         assert!(after.key.start < (40 + pause) * VAD_WINDOW);
-        assert_eq!(window_of(after.audio[0]), 40 + pause - windows_for(cfg.pad_before_ms) - 1);
+        assert_eq!(window_of(after.audio[0]), 40 + pause - to_windows(cfg.pad_before_ms));
         assert_eq!(window_of(r.finals[0].audio[0]), 0, "the whole ending starts at the beginning");
     }
 
@@ -582,7 +631,7 @@ mod tests {
         assert_eq!(r.pauses.len(), 2);
         let (before, after) = r.cut.unwrap();
         assert_eq!(before.key, r.pauses[0]);
-        assert_eq!(window_of(after.audio[0]), 40 + long - windows_for(cfg.pad_before_ms) - 1);
+        assert_eq!(window_of(after.audio[0]), 40 + long - to_windows(cfg.pad_before_ms));
         assert!(after.audio.contains(&((40 + long + 20 + 6 + 5) as f32)), "everything after the long pause");
     }
 
@@ -626,8 +675,8 @@ mod tests {
     #[test]
     fn long_dictation_splits_at_a_pause() {
         let cfg = SegmenterConfig::default();
-        let speech = windows_for(cfg.min_segment_ms) + 10;
-        let pause = windows_for(cfg.split_silence_ms) + 2;
+        let speech = to_windows(cfg.min_segment_ms) + 10;
+        let pause = to_windows(cfg.split_silence_ms) + 2;
         let r = run(cfg, &pattern(&[(speech, pause), (30, 0)]));
         assert_eq!(r.cuts.len(), 1, "one split expected");
         assert_eq!(r.cuts[0].0, 0);
@@ -641,7 +690,7 @@ mod tests {
     #[test]
     fn split_reuses_the_pause_snapshot_key() {
         let cfg = SegmenterConfig::default();
-        let r = run(cfg.clone(), &pattern(&[(windows_for(cfg.min_segment_ms) + 5, 40)]));
+        let r = run(cfg.clone(), &pattern(&[(to_windows(cfg.min_segment_ms) + 5, 40)]));
         assert_eq!(r.cut_keys.len(), 1);
         assert_eq!(r.pauses.first(), r.cut_keys.first());
         assert_eq!(r.long_pauses.first(), r.cut_keys.first());
@@ -659,12 +708,12 @@ mod tests {
     #[test]
     fn nonstop_speech_is_force_split() {
         let cfg = SegmenterConfig::default();
-        let total = windows_for(cfg.max_segment_ms) * 2 + 10;
+        let total = to_windows(cfg.max_segment_ms) * 2 + 10;
         let mut probs = vec![0.9; total];
-        probs[windows_for(cfg.max_segment_ms) - 5] = 0.3;
+        probs[to_windows(cfg.max_segment_ms) - 5] = 0.3;
         let r = run(cfg.clone(), &probs);
         assert!(!r.cuts.is_empty());
         // The first forced cut lands right after the quietest window.
-        assert_eq!(r.cuts[0].1, windows_for(cfg.max_segment_ms) - 5);
+        assert_eq!(r.cuts[0].1, to_windows(cfg.max_segment_ms) - 5);
     }
 }
