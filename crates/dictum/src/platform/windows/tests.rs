@@ -138,22 +138,31 @@ fn window_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
-/// Inserts on a helper thread (as the app does) while this thread pumps the edit control.
-fn insert_and_read(method: InsertMethod, text: &str) -> Option<String> {
-    let ui = create_ui(false, false).unwrap();
+/// Pumps this thread's messages until `done`: clipboard work on other threads may be waiting on
+/// a message to a window this thread owns.
+fn pump_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        pump_for(Duration::from_millis(10));
+    }
+}
+
+/// Inserts each text in turn on a helper thread (as the app's output thread does) while this
+/// thread pumps the edit control, waits for the clipboard restore, and returns what arrived.
+fn insert_and_read(ui: &Ui, method: InsertMethod, texts: &[&str]) -> Option<String> {
     step("focus an edit control");
     let edit = focused_edit()?;
     step("insert");
     let worker = {
         let ui = ui.clone();
-        let text = text.to_string();
-        std::thread::spawn(move || insert_text(&ui, &text, method, true))
+        let texts: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
+        std::thread::spawn(move || texts.iter().try_for_each(|text| insert_text(&ui, text, method, true)))
     };
-    // Keep pumping while joining: the worker may be waiting on a message to this thread.
-    while !worker.is_finished() {
-        pump_for(Duration::from_millis(20));
-    }
+    pump_until("the insert", || worker.is_finished());
     worker.join().unwrap().unwrap();
+    step("wait for the clipboard restore");
+    pump_until("the clipboard restore", || !PASTE.is_busy());
     step("read back");
     pump_for(Duration::from_millis(200));
     let result = window_text(edit);
@@ -180,6 +189,10 @@ fn clipboard_round_trip_preserves_previous_contents() {
     step("restore");
     clipboard::restore(owner, &saved).unwrap();
     assert_eq!(clipboard::read_text(owner).as_deref(), Some("original clipboard ✓"));
+    // Only the Unicode text was kept; Windows makes the 8-bit versions from it again.
+    let ansi = clipboard::read_format(owner, 1).expect("CF_TEXT available after restore");
+    assert!(ansi.starts_with(b"original clipboard "), "{ansi:?}");
+    assert!(clipboard::read_format(owner, 7).is_some(), "CF_OEMTEXT available after restore");
 }
 
 #[test]
@@ -192,12 +205,76 @@ fn paste_inserts_text_and_restores_clipboard() {
         return;
     }
     let text = "Hello from Dictum — ünïcödé ✓, line one. ";
-    let Some(inserted) = insert_and_read(InsertMethod::Paste, text) else {
+    let ui = create_ui(false, false).unwrap();
+    let Some(inserted) = insert_and_read(&ui, InsertMethod::Paste, &[text]) else {
         eprintln!("SKIPPED: no interactive desktop");
         return;
     };
     assert_eq!(inserted, text);
     assert_eq!(clipboard::read_text(owner).as_deref(), Some("keep me"), "clipboard restored");
+}
+
+#[test]
+fn back_to_back_pastes_wait_for_the_restore() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("back_to_back_pastes");
+    let ui = create_ui(false, false).unwrap();
+    if clipboard::set_text(ui.hwnd(), "keep me too").is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+    // The second paste must not save the first one's text as "the previous clipboard".
+    let Some(inserted) = insert_and_read(&ui, InsertMethod::Paste, &["First. ", "Second. "]) else {
+        eprintln!("SKIPPED: no interactive desktop");
+        return;
+    };
+    assert_eq!(inserted, "First. Second. ");
+    assert_eq!(clipboard::read_text(ui.hwnd()).as_deref(), Some("keep me too"), "clipboard restored");
+}
+
+#[test]
+fn paste_reuses_the_snapshot_taken_while_talking() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("paste_reuses_snapshot");
+    let ui = create_ui(false, false).unwrap();
+    let owner = ui.hwnd();
+    if clipboard::set_text(owner, "before dictation").is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+
+    step("snapshot while talking");
+    snapshot_clipboard(&ui);
+    pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
+    // Mark the copy: if the paste restores this text, it used the snapshot instead of saving.
+    clipboard::replace_saved_text(SNAPSHOT.lock().unwrap().as_mut().unwrap(), "from the snapshot");
+    let Some(inserted) = insert_and_read(&ui, InsertMethod::Paste, &["Snapshot one. "]) else {
+        eprintln!("SKIPPED: no interactive desktop");
+        return;
+    };
+    assert_eq!(inserted, "Snapshot one. ");
+    assert_eq!(clipboard::read_text(owner).as_deref(), Some("from the snapshot"), "snapshot reused");
+    assert!(SNAPSHOT.lock().unwrap().is_none(), "dropped after use");
+
+    step("clipboard changes after the snapshot");
+    clipboard::set_text(owner, "before dictation").unwrap();
+    snapshot_clipboard(&ui);
+    pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
+    clipboard::set_text(owner, "copied while talking").unwrap();
+    let inserted = insert_and_read(&ui, InsertMethod::Paste, &["Snapshot two. "]).unwrap();
+    assert_eq!(inserted, "Snapshot two. ");
+    assert_eq!(
+        clipboard::read_text(owner).as_deref(),
+        Some("copied while talking"),
+        "saved afresh instead of restoring the stale snapshot"
+    );
+
+    step("a cancelled dictation keeps no snapshot");
+    snapshot_clipboard(&ui);
+    discard_clipboard_snapshot();
+    pump_for(SNAPSHOT_DELAY + Duration::from_millis(300));
+    pump_until("the snapshot thread", || !PASTE.is_busy());
+    assert!(SNAPSHOT.lock().unwrap().is_none());
 }
 
 #[test]
@@ -207,7 +284,8 @@ fn typing_inserts_text_without_touching_clipboard() {
     let owner = create_message_window().unwrap();
     let _ = clipboard::set_text(owner, "untouched");
     let text = "Typed by Dictum: ünïcödé ✓ 😀 ";
-    let Some(inserted) = insert_and_read(InsertMethod::Type, text) else {
+    let ui = create_ui(false, false).unwrap();
+    let Some(inserted) = insert_and_read(&ui, InsertMethod::Type, &[text]) else {
         eprintln!("SKIPPED: no interactive desktop");
         return;
     };

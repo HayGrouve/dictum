@@ -125,6 +125,6 @@ pub fn wait_for_modifiers_released(timeout: Duration) {
             log::warn!("modifier keys still held; inserting anyway");
             return;
         }
-        sleep(Duration::from_millis(5));
+        sleep(Duration::from_millis(1));
     }
 }

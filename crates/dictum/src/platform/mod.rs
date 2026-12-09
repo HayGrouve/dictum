@@ -3,6 +3,8 @@
 //! Every platform module exposes the same free functions and `Ui` handle; `app.rs` only talks to
 //! this interface.
 
+mod paste;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
