@@ -24,7 +24,7 @@ const RATE: f64 = 16_000.0;
 
 /// What the controller sends the worker, with the measured cost of each transcription.
 enum Job {
-    Speculate { part: Part, superseded_at: Option<f64> },
+    Speculate { part: Part, superseded_at: Option<f64>, kept: bool },
     Segment(Part),
     Finish(Vec<Part>),
 }
@@ -71,7 +71,7 @@ fn replay(jobs: &[(f64, Job)]) -> Replay {
     for (arrival, job) in jobs {
         let start = r.free.max(*arrival);
         match job {
-            Job::Speculate { part, superseded_at } => match *superseded_at {
+            Job::Speculate { part, superseded_at, .. } => match *superseded_at {
                 Some(at) if at <= start => {}                      // skipped while queued
                 Some(at) if at < start + part.secs => r.free = at, // interrupted
                 _ => {
@@ -129,7 +129,7 @@ fn dictate(engine: &mut Parakeet, vad: &mut Vad, audio: &[f32]) -> Outcome {
     let mut speculated: Option<SegmentKey> = None;
     let supersede = |jobs: &mut Vec<(f64, Job)>, at: f64| {
         for (_, job) in jobs.iter_mut() {
-            if let Job::Speculate { superseded_at: s @ None, .. } = job {
+            if let Job::Speculate { superseded_at: s @ None, kept: false, .. } = job {
                 *s = Some(at);
             }
         }
@@ -144,10 +144,17 @@ fn dictate(engine: &mut Parakeet, vad: &mut Vad, audio: &[f32]) -> Outcome {
                     supersede(&mut jobs, now);
                     speculated = Some(snapshot.key);
                     let part = transcribe(engine, &snapshot);
-                    jobs.push((now, Job::Speculate { part, superseded_at: None }));
+                    jobs.push((now, Job::Speculate { part, superseded_at: None, kept: false }));
                 }
                 SegmentEvent::Segment(segment) => {
-                    if speculated.take() != Some(segment.key) {
+                    if speculated.take() == Some(segment.key) {
+                        // The latest speculation is kept: never skipped or interrupted.
+                        if let Some((_, Job::Speculate { kept, .. })) =
+                            jobs.iter_mut().rev().find(|(_, j)| matches!(j, Job::Speculate { .. }))
+                        {
+                            *kept = true;
+                        }
+                    } else {
                         supersede(&mut jobs, now);
                     }
                     jobs.push((now, Job::Segment(transcribe(engine, &segment))));

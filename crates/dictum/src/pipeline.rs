@@ -134,7 +134,10 @@ pub struct SpecControl {
 #[derive(Default)]
 struct SpecState {
     generation: u64,
-    running: bool,
+    /// Generation of the speculation being transcribed.
+    running: Option<u64>,
+    /// A speculation that an early segment will reuse: never skipped or interrupted.
+    kept: Option<u64>,
     /// Keys of the speculative transcripts done for the latest session that had one.
     ready: Vec<(SessionId, SegmentKey)>,
 }
@@ -144,29 +147,42 @@ impl SpecControl {
         Ok(Arc::new(Self { state: Mutex::default(), interrupt: Interrupt::new()? }))
     }
 
-    /// Invalidates every queued or running speculation; returns the new generation.
+    /// Invalidates every queued or running speculation (except a kept one); returns the new
+    /// generation.
     fn supersede(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.generation += 1;
-        if state.running {
+        if state.running.is_some() && state.running != state.kept {
             self.interrupt.trigger();
         }
         state.generation
     }
 
+    /// Invalidates every queued or running speculation, kept or not.
+    fn abandon(&self) {
+        self.state.lock().unwrap().kept = None;
+        self.supersede();
+    }
+
+    /// Keeps the latest speculation whatever comes next: an early segment reuses it.
+    fn keep(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.kept = Some(state.generation);
+    }
+
     /// Worker side: claims the right to run a speculation of `generation`.
     fn begin(&self, generation: u64) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.generation != generation {
+        if state.generation != generation && state.kept != Some(generation) {
             return false;
         }
-        state.running = true;
+        state.running = Some(generation);
         self.interrupt.reset();
         true
     }
 
     fn end(&self) {
-        self.state.lock().unwrap().running = false;
+        self.state.lock().unwrap().running = None;
     }
 
     /// Worker side: the speculative transcript of `key` is done and kept for the session.
@@ -275,7 +291,9 @@ impl Dictation {
                     }
                 }
                 SegmentEvent::Segment(segment) => {
-                    if rec.speculated.take() != Some(segment.key) {
+                    if rec.speculated.take() == Some(segment.key) {
+                        self.spec.keep();
+                    } else {
                         self.spec.supersede();
                     }
                     send(&self.jobs, Job::Segment { session, segment });
@@ -307,7 +325,7 @@ impl Dictation {
     /// Discards the recording and any work queued for it.
     pub fn cancel(&mut self) {
         if let Some(rec) = self.current.take() {
-            self.spec.supersede();
+            self.spec.abandon();
             send(&self.jobs, Job::Abort { session: rec.session });
         }
     }
@@ -624,6 +642,24 @@ mod tests {
         let (speculative, direct) = finish(rig);
         assert!(speculative >= 1);
         assert_eq!(direct, 0, "nothing may be transcribed after the release");
+    }
+
+    #[test]
+    fn a_speculation_reused_by_an_early_segment_is_not_interrupted() {
+        // Speculations take a while, so the one an early segment reuses is still running when
+        // the next pause comes.
+        let mut rig = rig_full(false, Duration::from_millis(300), None);
+        rig.dictation.start(16_000, Style::Plain);
+        let mut audio = jfk(); // 11 s: split off at the next long pause
+        audio.extend(vec![0.0; 16_000]);
+        audio.extend(jfk_between(0.0, 2.12 + 0.3)); // more speech, a pause, release
+        feed(&mut rig.dictation, &audio);
+        rig.dictation.stop(Instant::now()).unwrap();
+        rig.done.recv_timeout(Duration::from_secs(10)).unwrap();
+        let calls = rig.calls.clone();
+        finish(rig);
+        let direct = calls.direct_samples.lock().unwrap().clone();
+        assert!(direct.iter().all(|&n| n < 16_000 * 5), "the 11 s segment was transcribed again: {direct:?}");
     }
 
     #[test]
