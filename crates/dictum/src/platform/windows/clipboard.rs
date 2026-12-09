@@ -282,6 +282,14 @@ unsafe fn read_global(handle: HANDLE) -> Option<Vec<u8>> {
     }
 }
 
+/// Replaces the clipboard with one format of raw data (tests only).
+#[cfg(test)]
+pub(super) fn set_raw(owner: HWND, format: u32, bytes: &[u8]) -> Result<()> {
+    let _open = Open::new(owner)?;
+    unsafe { EmptyClipboard() };
+    set(format, bytes)
+}
+
 /// Raw data of one format, if it is on the clipboard (tests only).
 #[cfg(test)]
 pub(super) fn read_format(owner: HWND, format: u32) -> Option<Vec<u8>> {

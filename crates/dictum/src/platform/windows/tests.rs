@@ -151,23 +151,48 @@ fn pump_until(what: &str, done: impl Fn() -> bool) {
 /// Inserts each text in turn on a helper thread (as the app's output thread does) while this
 /// thread pumps the edit control, waits for the clipboard restore, and returns what arrived.
 fn insert_and_read(ui: &Ui, method: InsertMethod, texts: &[&str]) -> Option<String> {
+    insert_and_read_timed(ui, method, texts).map(|(text, _)| text)
+}
+
+/// [`insert_and_read`], plus how long the inserts took (what the user waits for).
+fn insert_and_read_timed(ui: &Ui, method: InsertMethod, texts: &[&str]) -> Option<(String, Duration)> {
     step("focus an edit control");
     let edit = focused_edit()?;
     step("insert");
     let worker = {
         let ui = ui.clone();
         let texts: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
-        std::thread::spawn(move || texts.iter().try_for_each(|text| insert_text(&ui, text, method, true)))
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            texts.iter().try_for_each(|text| insert_text(&ui, text, method, true)).map(|()| started.elapsed())
+        })
     };
     pump_until("the insert", || worker.is_finished());
-    worker.join().unwrap().unwrap();
+    let took = worker.join().unwrap().unwrap();
     step("wait for the clipboard restore");
     pump_until("the clipboard restore", || !PASTE.is_busy());
     step("read back");
     pump_for(Duration::from_millis(200));
     let result = window_text(edit);
     unsafe { DestroyWindow(edit) };
-    Some(result)
+    Some((result, took))
+}
+
+/// A 4K, 32-bit screenshot as CF_DIB data (about 33 MB).
+fn screenshot_dib() -> Vec<u8> {
+    let (width, height) = (3840i32, 2160i32);
+    let pixels = (width * height * 4) as usize;
+    let mut dib = Vec::with_capacity(40 + pixels);
+    for field in [40u32.to_le_bytes(), width.to_le_bytes(), height.to_le_bytes()] {
+        dib.extend_from_slice(&field);
+    }
+    dib.extend_from_slice(&1u16.to_le_bytes()); // planes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+    dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    dib.extend_from_slice(&(pixels as u32).to_le_bytes());
+    dib.extend_from_slice(&[0; 16]); // resolution, palette
+    dib.extend((0..pixels).map(|i| (i % 251) as u8));
+    dib
 }
 
 #[test]
@@ -275,6 +300,53 @@ fn paste_reuses_the_snapshot_taken_while_talking() {
     pump_for(SNAPSHOT_DELAY + Duration::from_millis(300));
     pump_until("the snapshot thread", || !PASTE.is_busy());
     assert!(SNAPSHOT.lock().unwrap().is_none());
+}
+
+#[test]
+fn paste_with_a_screenshot_on_the_clipboard() {
+    const CF_DIB: u32 = 8;
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("paste_with_a_screenshot");
+    let ui = create_ui(false, false).unwrap();
+    let owner = ui.hwnd();
+    let dib = screenshot_dib();
+    if clipboard::set_raw(owner, CF_DIB, &dib).is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+    let restored = |what: &str| {
+        let now = clipboard::read_format(owner, CF_DIB).expect("CF_DIB restored");
+        assert!(now.len() >= dib.len() && now[..dib.len()] == dib[..], "{what}: the screenshot restored");
+    };
+    step("what saving and restoring cost");
+    let started = Instant::now();
+    let saved = clipboard::save(owner).unwrap();
+    let save = started.elapsed();
+    let started = Instant::now();
+    clipboard::restore(owner, &saved).unwrap();
+    let restore = started.elapsed();
+    drop(saved);
+    restored("plain restore");
+
+    step("paste, saving at paste time");
+    let Some((inserted, fresh)) = insert_and_read_timed(&ui, InsertMethod::Paste, &["Fresh. "]) else {
+        eprintln!("SKIPPED: no interactive desktop");
+        return;
+    };
+    assert_eq!(inserted, "Fresh. ");
+    restored("fresh save");
+
+    step("paste with the snapshot");
+    snapshot_clipboard(&ui);
+    pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
+    let (inserted, reused) = insert_and_read_timed(&ui, InsertMethod::Paste, &["Snapshot. "]).unwrap();
+    assert_eq!(inserted, "Snapshot. ");
+    restored("snapshot");
+    eprintln!(
+        "TIMING (33 MB screenshot on the clipboard): save {save:.0?}, restore {restore:.0?}; \
+         paste until read: {fresh:.0?} saving then, {reused:.0?} with the snapshot \
+         (before this change the paste also waited 30 ms + the restore)"
+    );
 }
 
 #[test]
