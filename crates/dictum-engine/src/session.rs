@@ -1,18 +1,24 @@
 use std::path::Path;
-use std::sync::Once;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 
 use crate::Device;
 
-static INIT: Once = Once::new();
+/// The process-wide ONNX Runtime environment. `ort` allows only one per
+/// process, and sessions are built against it, so it lives for the whole run.
+fn environment() -> ort::Result<&'static Environment> {
+    static ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+    ENV.get_or_init(|| ort::init().with_name("dictum").build().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| ort::Error::new(e.clone()))
+}
 
 pub(crate) fn init_runtime() {
-    INIT.call_once(|| {
-        let _ = ort::init().with_name("dictum").commit();
-    });
+    let _ = environment();
 }
 
 pub(crate) enum Source<'a> {
@@ -22,9 +28,8 @@ pub(crate) enum Source<'a> {
 
 /// Builds an ONNX Runtime session tuned for low-latency, single-stream inference.
 pub(crate) fn build(source: Source<'_>, threads: usize, device: Device) -> Result<Session> {
-    init_runtime();
     let built: ort::Result<Session> = (|| {
-        let mut builder = Session::builder()?
+        let mut builder = Session::builder(environment()?)?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_inter_threads(1)?;
         if threads > 0 {
