@@ -102,14 +102,15 @@ After editing the file by hand, use *Restart* in the menu.
 ## Performance
 
 Measured by `cargo test --release -p dictum-engine --test accuracy` (same results in CI on
-Windows, macOS and Linux):
+Windows, macOS and Linux) and `--test latency` (release → text ready, replayed on a virtual
+clock with real transcription times):
 
 | | |
 | --- | --- |
 | Accuracy (LibriSpeech dev-clean sample + JFK) | **2.5 % WER** |
 | Speed (4 vCPU slice of a Ryzen 5 5600G, WSL) | **~19× faster than real time** on CPU (11 s of speech → 0.57 s) |
 | Speed (GitHub's Windows runner, only 2 vCPUs) | ~6× faster than real time (11 s → 1.9 s) |
-| Text ready after you release the key, typical dictation | **≈ 0 ms** (measured 12–615 µs) — transcribed speculatively while you pause |
+| Text ready after you release the key, typical dictation | **≈ 0 ms** if you pause for a second first; **≈ 0.2–0.3 s** if you let go 250–400 ms after the last word (speculation starts ~150–250 ms after it) |
 | 150 s continuous dictation | split at pauses and transcribed while you talk; ≈ 0 ms left at release, 3.1 % WER |
 
 Inference speed scales with physical cores (ONNX Runtime uses one thread per core by default;
@@ -118,8 +119,10 @@ usually ready before you let go of the key.
 
 How: the model stays loaded and warmed up; the microphone stream stays open but paused (so
 starting costs milliseconds and Windows doesn't show the mic as in use); Silero VAD trims silence
-and finds pauses; each pause triggers a speculative transcription whose result is reused if you
-release without saying more, and cancelled mid-inference if you keep talking. See
+and finds pauses; each pause (from ~150–250 ms after the last word) triggers a speculative
+transcription whose result is reused if you release without saying more, and cancelled
+mid-inference if you keep talking. If you say more after a long pause (≥ 0.45 s), only that last
+part is left to transcribe at release. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Privacy
