@@ -45,7 +45,9 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   one for each pause's full text (`polish_ahead`) and `Finish` reuses it when nothing more was
   said. The output thread waits until `timeout_ms` after the release, then falls back to the
   plain text. `hotkey::Machine` tracks which hotkey started a dictation (`Style`); a longer
-  hotkey completed within 300 ms switches a fresh dictation to it.
+  hotkey completed within 300 ms switches a fresh dictation to it. Once a polished dictation
+  has lasted 350 ms (so it isn't another shortcut), `Polisher::warm` opens the connection with
+  a free `GET /v1/models`, at most every 10 s, so the first rewrite skips DNS, TCP and TLS.
 - **`audio.rs`** — cpal input stream opened once, then paused/resumed per dictation; follows
   default-device changes; mono mixdown in the callback.
 - **`app.rs`** — thread wiring, model download/load, status board → tray, safety nets (missed

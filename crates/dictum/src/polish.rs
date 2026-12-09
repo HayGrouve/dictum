@@ -107,7 +107,7 @@ impl Polisher {
     }
 
     /// Connects to the API in the background, so the first rewrite of a dictation doesn't pay
-    /// for DNS, TCP and TLS. Called when the polish hotkey goes down; at most once per
+    /// for DNS, TCP and TLS. Called shortly after a polished dictation starts; at most once per
     /// [`WARM_INTERVAL`].
     pub fn warm(&self) {
         {

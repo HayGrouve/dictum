@@ -231,6 +231,7 @@ pub fn run() -> Result<()> {
                 dictation,
                 mode: Mode::Idle,
                 polisher,
+                warm_at: None,
             }
             .run(cmd_rx);
         });
@@ -321,6 +322,9 @@ enum Mode {
 
 /// Taps shorter than this are treated as accidental.
 const MIN_HOLD: Duration = Duration::from_millis(250);
+/// A polished dictation pre-connects to the API once it has lasted this long: past the 300 ms in
+/// which the hotkey can still turn out to be part of another shortcut (Option+E and the like).
+const WARM_AFTER: Duration = Duration::from_millis(350);
 /// Hotkey physically up this long without a release event from the hook: stop anyway.
 const MISSED_RELEASE: Duration = Duration::from_millis(500);
 
@@ -340,8 +344,9 @@ struct Controller {
     mic: Mic,
     dictation: Dictation,
     mode: Mode,
-    /// Pre-connected when the polish hotkey goes down.
+    /// Pre-connects once a polished dictation has outlived the other-shortcut window.
     polisher: Option<Arc<Polisher>>,
+    warm_at: Option<Instant>,
 }
 
 impl Controller {
@@ -369,6 +374,14 @@ impl Controller {
 
             if !self.dictation.is_recording() {
                 continue;
+            }
+            if let Some(at) = self.warm_at
+                && Instant::now() >= at
+            {
+                self.warm_at = None;
+                if let Some(polisher) = &self.polisher {
+                    polisher.warm();
+                }
             }
             // Safety net: a missed key-up must not leave the mic on forever. Normal releases
             // arrive from the hook within milliseconds, long before this fires.
@@ -400,14 +413,14 @@ impl Controller {
     }
 
     fn on_action(&mut self, action: Action) {
-        if let (Action::Start(Style::Polish), Some(polisher)) = (action, &self.polisher) {
-            polisher.warm();
-        }
         match action {
             // A longer hotkey completed right after the start: same recording, other style.
             Action::Start(style) if self.dictation.is_recording() => {
                 self.style = style;
                 self.dictation.set_style(style);
+                if style == Style::Polish {
+                    self.warm_at.get_or_insert_with(|| Instant::now() + WARM_AFTER);
+                }
                 log::debug!("switched to {style:?}");
             }
             Action::Start(style) => self.start(style),
@@ -447,6 +460,7 @@ impl Controller {
                 self.dictation.start(rate, style);
                 log::debug!("recording started with {} ({style:?})", self.hotkey());
                 self.mode = Mode::Holding { since: Instant::now() };
+                self.warm_at = (style == Style::Polish).then(|| Instant::now() + WARM_AFTER);
                 self.board.update(|s| s.recording = true);
                 self.ui.cue(Cue::Start);
                 if self.config.insert_method == InsertMethod::Paste && self.config.restore_clipboard {

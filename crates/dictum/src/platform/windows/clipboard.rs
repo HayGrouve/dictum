@@ -95,9 +95,11 @@ pub fn save(owner: HWND) -> Result<Saved> {
             formats.push((format, bytes));
         }
     }
-    // Rendering delayed formats for us may count as a change; what we saved is what is there now.
+    // Rendering delayed formats for us counts as a change, and happens while the clipboard is
+    // open; read the number before closing so a copy made right after can't take our place.
+    let sequence = sequence();
     drop(open);
-    Ok(Saved { formats, sequence: sequence() })
+    Ok(Saved { formats, sequence })
 }
 
 fn utf16_bytes(text: &str) -> Vec<u8> {
