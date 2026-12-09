@@ -1,3 +1,6 @@
 target/
 *.part
 /models/
+
+# Claude Code local settings (personal permissions, never commit)
+.claude/settings.local.json
