@@ -184,6 +184,12 @@ fn dictate(engine: &mut Parakeet, vad: &mut Vad, audio: &[f32]) -> Dictation {
     }
 }
 
+/// ".", "?" and "!" before the last word.
+fn count_sentence_ends(text: &str) -> usize {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.iter().take(words.len().saturating_sub(1)).filter(|w| w.ends_with(['.', '?', '!'])).count()
+}
+
 #[test]
 fn long_dictation_is_split_and_stays_accurate() {
     let Some(mut engine) = engine() else { return };
@@ -192,8 +198,12 @@ fn long_dictation_is_split_and_stays_accurate() {
     // ~150 s of continuous "dictation": every reference utterance separated by 0.8 s pauses.
     let mut audio = Vec::new();
     let mut reference = Vec::new();
+    // Sentence ends the model writes when each utterance is transcribed on its own.
+    let mut sentence_ends = 0;
     for (id, text) in &references() {
-        audio.extend(load_audio(&audio_path(id)));
+        let utterance = load_audio(&audio_path(id));
+        sentence_ends += count_sentence_ends(&engine.transcribe(&utterance).unwrap().text) + 1;
+        audio.extend(utterance);
         audio.extend(std::iter::repeat_n(0.0f32, 12_800));
         reference.extend(normalize(text));
     }
@@ -208,6 +218,11 @@ fn long_dictation_is_split_and_stays_accurate() {
         d.reused,
         d.work_at_release,
         wer * 100.0
+    );
+    // Joining segments must keep the periods at the ends of utterances (the splits fall there).
+    eprintln!(
+        "sentence ends: {} (utterances on their own: {sentence_ends})",
+        count_sentence_ends(&d.text) + 1
     );
     assert!(d.early_segments >= 3, "expected the long dictation to be split");
     assert!(d.reused >= 1, "speculative transcripts should be reused for splits");
