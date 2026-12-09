@@ -5,7 +5,7 @@
 //! Rewrites start while the user is still talking: every pause's speculative transcript is sent
 //! right away, so when the hotkey is released the result is often already on its way back.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -15,9 +15,13 @@ use serde_json::{Value, json};
 use crate::config::PolishConfig;
 
 const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+/// A free, tiny authenticated request that opens the connection rewrites then reuse.
+const WARM_URL: &str = "https://api.anthropic.com/v1/models?limit=1";
 const API_VERSION: &str = "2023-06-01";
 /// Longer than any sensible `timeout_ms`; a speculative request nobody waits for still ends.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Idle connections stay pooled for 15 s (ureq's default); re-warming sooner gains nothing.
+const WARM_INTERVAL: Duration = Duration::from_secs(10);
 
 const INSTRUCTIONS: &str = "\
 You clean up dictated text from a web developer. The text comes from speech recognition and is \
@@ -63,17 +67,23 @@ Output only the rewritten prompt, in the language of the dictation.";
 /// What the network side of polishing has to do; a fake stands in for Claude in tests.
 pub trait Rewrite: Send + Sync {
     fn rewrite(&self, text: &str) -> Result<String>;
+
+    /// Opens a connection that the next [`Rewrite::rewrite`] can reuse.
+    fn warm(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Starts rewrites in the background and hands out their results.
 pub struct Polisher {
     rewrite: Arc<dyn Rewrite>,
     timeout: Duration,
+    warmed: Mutex<Option<Instant>>,
 }
 
 impl Polisher {
     pub fn new(rewrite: Arc<dyn Rewrite>, timeout: Duration) -> Arc<Self> {
-        Arc::new(Self { rewrite, timeout })
+        Arc::new(Self { rewrite, timeout, warmed: Mutex::new(None) })
     }
 
     /// The Claude-backed polisher, or why there can't be one.
@@ -94,6 +104,30 @@ impl Polisher {
     /// How long after the release the result is waited for.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// Connects to the API in the background, so the first rewrite of a dictation doesn't pay
+    /// for DNS, TCP and TLS. Called when the polish hotkey goes down; at most once per
+    /// [`WARM_INTERVAL`].
+    pub fn warm(&self) {
+        {
+            let mut warmed = self.warmed.lock().unwrap_or_else(|e| e.into_inner());
+            if warmed.is_some_and(|at| at.elapsed() < WARM_INTERVAL) {
+                return;
+            }
+            *warmed = Some(Instant::now());
+        }
+        let rewrite = self.rewrite.clone();
+        let spawned = std::thread::Builder::new().name("polish-warm".into()).spawn(move || {
+            let started = Instant::now();
+            match rewrite.warm() {
+                Ok(()) => log::debug!("polish connection ready in {:.0?}", started.elapsed()),
+                Err(e) => log::debug!("could not pre-connect for polishing: {e:#}"),
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("failed to start pre-connecting: {e}");
+        }
     }
 
     /// Sends `text` off to be rewritten. Dropping the result abandons it.
@@ -223,6 +257,23 @@ impl Rewrite for Claude {
         }
         parse_response(&json)
     }
+
+    fn warm(&self) -> Result<()> {
+        let mut response = self
+            .agent
+            .get(WARM_URL)
+            .config()
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .http_status_as_error(false)
+            .build()
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", API_VERSION)
+            .call()
+            .context("request to the Anthropic API failed")?;
+        // Reading the body to the end is what returns the connection to the pool.
+        response.body_mut().with_config().limit(1 << 16).read_to_vec()?;
+        Ok(())
+    }
 }
 
 fn request_body(model: &str, system: &str, text: &str) -> Value {
@@ -290,6 +341,33 @@ mod tests {
             pending.until(Instant::now() + Duration::from_secs(5)).wait().unwrap(),
             "Rename the `Navbar` component."
         );
+    }
+
+    struct CountWarm(std::sync::atomic::AtomicUsize);
+
+    impl Rewrite for CountWarm {
+        fn rewrite(&self, text: &str) -> Result<String> {
+            Ok(text.to_string())
+        }
+
+        fn warm(&self) -> Result<()> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn warms_at_most_once_per_interval() {
+        let counter = Arc::new(CountWarm(Default::default()));
+        let polisher = Polisher::new(counter.clone(), Duration::from_secs(1));
+        polisher.warm();
+        polisher.warm();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while counter.0.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -139,6 +139,7 @@ pub fn run() -> Result<()> {
         let board = board.clone();
         let ready = ready.clone();
         let spec = spec.clone();
+        let polisher = polisher.clone();
         let models_dir = config.model_dir.clone().unwrap_or(paths.models_dir.clone());
         spawn("worker", move || {
             // Retry with backoff: the first run may happen offline or on a flaky connection.
@@ -228,6 +229,7 @@ pub fn run() -> Result<()> {
                 mic,
                 dictation,
                 mode: Mode::Idle,
+                polisher,
             }
             .run(cmd_rx);
         });
@@ -337,6 +339,8 @@ struct Controller {
     mic: Mic,
     dictation: Dictation,
     mode: Mode,
+    /// Pre-connected when the polish hotkey goes down.
+    polisher: Option<Arc<Polisher>>,
 }
 
 impl Controller {
@@ -395,6 +399,9 @@ impl Controller {
     }
 
     fn on_action(&mut self, action: Action) {
+        if let (Action::Start(Style::Polish), Some(polisher)) = (action, &self.polisher) {
+            polisher.warm();
+        }
         match action {
             // A longer hotkey completed right after the start: same recording, other style.
             Action::Start(style) if self.dictation.is_recording() => {
