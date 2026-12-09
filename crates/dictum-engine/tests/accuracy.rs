@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use common::*;
@@ -139,17 +140,17 @@ fn dictate(engine: &mut Parakeet, vad: &mut Vad, audio: &[f32]) -> Dictation {
     let mut segmenter = Segmenter::new(SegmenterConfig::default());
     let mut parts = Vec::new();
     let (mut early_segments, mut pauses, mut reused) = (0, 0, 0);
-    let mut speculation: Option<(dictum_engine::SegmentKey, String)> = None;
+    let mut speculations: HashMap<dictum_engine::SegmentKey, String> = HashMap::new();
     let transcribe = |engine: &mut Parakeet,
                       segment: dictum_engine::FinalSegment,
-                      spec: &mut Option<(dictum_engine::SegmentKey, String)>,
+                      spec: &mut HashMap<dictum_engine::SegmentKey, String>,
                       reused: &mut usize| {
-        match spec.take() {
-            Some((key, text)) if key == segment.key => {
+        match spec.remove(&segment.key) {
+            Some(text) => {
                 *reused += 1;
                 text
             }
-            _ => engine.transcribe(&segment.audio).unwrap().text,
+            None => engine.transcribe(&segment.audio).unwrap().text,
         }
     };
     for chunk in audio.chunks(160) {
@@ -157,19 +158,22 @@ fn dictate(engine: &mut Parakeet, vad: &mut Vad, audio: &[f32]) -> Dictation {
             match event {
                 SegmentEvent::Segment(segment) => {
                     early_segments += 1;
-                    parts.push(transcribe(engine, segment, &mut speculation, &mut reused));
+                    parts.push(transcribe(engine, segment, &mut speculations, &mut reused));
+                    speculations.clear();
                 }
                 SegmentEvent::Pause(snapshot) => {
                     pauses += 1;
                     let text = engine.transcribe(&snapshot.audio).unwrap().text;
-                    speculation = Some((snapshot.key, text));
+                    speculations.insert(snapshot.key, text);
                 }
+                SegmentEvent::LongPause(_) => {}
             }
         }
     }
     let started = Instant::now();
-    if let Some(tail) = segmenter.finish(Some(vad)).unwrap() {
-        parts.push(transcribe(engine, tail, &mut speculation, &mut reused));
+    let ending = segmenter.finish(Some(vad)).unwrap();
+    for segment in ending.segments(|key| speculations.contains_key(&key), None) {
+        parts.push(transcribe(engine, segment, &mut speculations, &mut reused));
     }
     Dictation {
         text: text::join_segments(parts),
@@ -232,7 +236,7 @@ fn silence_and_noise_produce_no_text() {
     let silence = vec![0.0f32; 32_000];
     let mut segmenter = Segmenter::new(SegmenterConfig::default());
     segmenter.push(&silence, Some(&mut vad)).unwrap();
-    assert!(segmenter.finish(Some(&mut vad)).unwrap().is_none(), "silence must be dropped by the VAD");
+    assert!(segmenter.finish(Some(&mut vad)).unwrap().whole.is_none(), "silence must be dropped by the VAD");
     assert!(!segmenter.heard_speech());
 
     // Even if something slips past the VAD, the recogniser must not invent words from hiss.

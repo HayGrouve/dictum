@@ -185,9 +185,10 @@ pub fn run() -> Result<()> {
                     let started = Instant::now();
                     match platform::insert_text(&ui, &text, config.insert_method, config.restore_clipboard) {
                         Ok(()) => log::info!(
-                            "inserted {} chars (text ready {:.0?} after release, insert took {:.0?})",
+                            "inserted {} chars (text ready {:.0?} after release, {}, insert took {:.0?})",
                             text.chars().count(),
                             done.latency,
+                            done.speculation,
                             started.elapsed()
                         ),
                         Err(e) => {
@@ -480,6 +481,7 @@ impl Controller {
         if !self.dictation.is_recording() {
             return;
         }
+        let released = Instant::now();
         if let Mode::Holding { since } = self.mode
             && since.elapsed() < MIN_HOLD
         {
@@ -494,7 +496,7 @@ impl Controller {
         let recorded = self.dictation.recorded();
         let kind = if self.style == Style::Polish { " for a polished prompt" } else { "" };
         self.mode = Mode::Idle;
-        let stopped = self.dictation.stop();
+        let stopped = self.dictation.stop(released);
         self.board.update(|s| {
             s.recording = false;
             s.hands_free = false;
