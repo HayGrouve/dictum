@@ -35,8 +35,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 pub use input::wait_for_modifiers_released;
 pub use keys::hotkey_held;
 
-use super::paste::{Gate, RESTORE_MARGIN, SNAPSHOT_DELAY, Tickets};
-use crate::app::Command;
+use super::paste::{Gate, RESTORE_MARGIN, SNAPSHOT_DELAY, SnapshotTicket, Tickets};
+use crate::app::{Command, spawn};
 use crate::config::{Bindings, InsertMethod};
 use crate::hotkey::Machine;
 use crate::indicator::{Meter, Phase};
@@ -449,8 +449,9 @@ static SNAPSHOTS: Tickets = Tickets::new();
 
 /// A dictation that will paste and restore the clipboard has started: save the pasteboard in the
 /// background while the user talks, so the paste doesn't have to. The copy itself is made (and
-/// kept) on the main thread, like all pasteboard work.
-pub fn snapshot_clipboard(_ui: &Ui) {
+/// kept) on the main thread, like all pasteboard work. Unlike on Windows, reading the pasteboard
+/// doesn't lock other apps out of writing to it.
+pub fn snapshot_clipboard(_ui: &Ui) -> SnapshotTicket {
     let ticket = SNAPSHOTS.issue();
     main_async(clipboard::discard_snapshot);
     spawn("clipboard snapshot", move || {
@@ -463,17 +464,14 @@ pub fn snapshot_clipboard(_ui: &Ui) {
             on_main(|| clipboard::snapshot(|| SNAPSHOTS.is_valid(ticket)));
         }
     });
+    ticket
 }
 
-/// The dictation won't paste after all: drop its pasteboard snapshot.
-pub fn discard_clipboard_snapshot() {
-    SNAPSHOTS.revoke();
-    main_async(clipboard::discard_snapshot);
-}
-
-fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
-    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
-        log::error!("failed to start the {name} thread: {e}");
+/// The dictation `ticket` was issued for won't paste: drop its pasteboard snapshot. Does nothing
+/// if a newer dictation has taken one since.
+pub fn discard_clipboard_snapshot(ticket: SnapshotTicket) {
+    if SNAPSHOTS.revoke_if(ticket) {
+        main_async(clipboard::discard_snapshot);
     }
 }
 
@@ -491,7 +489,13 @@ pub fn insert_text(_ui: &Ui, text: &str, method: InsertMethod, restore_clipboard
             SNAPSHOTS.revoke();
             on_main(|| clipboard::save_and_offer(text))?;
             clipboard::arm();
-            input::paste()?;
+            if let Err(e) = input::paste() {
+                // Nothing was pasted: don't leave our text in place of the user's clipboard.
+                if let Err(e) = on_main(clipboard::restore) {
+                    log::warn!("could not restore the clipboard: {e:#}");
+                }
+                return Err(e);
+            }
             // Restore as soon as the target app has read the text (or give up waiting).
             let consumed = clipboard::wait_consumed(Duration::from_millis(1500));
             if !consumed {
