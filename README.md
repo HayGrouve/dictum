@@ -131,7 +131,9 @@ dictation also connects to the API as it starts (an empty request with just your
 `[polish]` set up, nothing is sent anywhere.
 When pasting, your previous clipboard contents (all formats) are put back and the dictated text
 stays out of clipboard history: Windows is told to exclude it from clipboard history and cloud
-clipboard, and on macOS it is marked transient so clipboard managers skip it.
+clipboard, and on macOS it is marked transient so clipboard managers skip it. To paste faster,
+Dictum copies your clipboard into memory shortly after you start talking; that copy never leaves
+the app or touches disk, and is dropped once the paste is done or the dictation is cancelled.
 
 ## Installing
 

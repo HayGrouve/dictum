@@ -5,6 +5,9 @@
 
 mod paste;
 
+#[cfg(any(windows, target_os = "macos"))]
+pub use self::paste::SnapshotTicket;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

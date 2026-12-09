@@ -26,7 +26,7 @@ mod audio;
 mod logging;
 #[cfg(any(windows, target_os = "macos"))]
 mod paths;
-#[cfg(any(windows, target_os = "macos"))]
+// Everywhere, for its platform-independent part (`paste.rs`) and its tests.
 mod platform;
 
 #[cfg(any(windows, target_os = "macos"))]

@@ -9,6 +9,8 @@
 //! snapshot, the paste and the restore after it. A snapshot must never read the clipboard while
 //! our text is offered on it (reading it would look like the paste being consumed), and the next
 //! paste must not start before the previous restore finished.
+//!
+//! Platform independent, so it is compiled (and tested) on every OS.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -44,7 +46,7 @@ impl Gate {
         Pass(self)
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub fn is_busy(&self) -> bool {
         *self.busy.lock().unwrap()
     }
@@ -60,7 +62,11 @@ impl Drop for Pass {
     }
 }
 
-/// Which dictation a background snapshot is for. A snapshot is only kept while its ticket is
+/// Identifies the dictation a clipboard snapshot was taken for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotTicket(u64);
+
+/// Which dictation the background snapshot is for. A snapshot is only kept while its ticket is
 /// valid: a new dictation, a cancel or the paste itself revokes it, so the clipboard's contents
 /// are not held longer than needed.
 pub struct Tickets(AtomicU64);
@@ -70,15 +76,77 @@ impl Tickets {
         Self(AtomicU64::new(0))
     }
 
-    pub fn issue(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::SeqCst) + 1
+    /// A ticket for a new snapshot; every earlier one is no longer valid.
+    pub fn issue(&self) -> SnapshotTicket {
+        SnapshotTicket(self.0.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
+    /// Invalidates whichever ticket is current.
     pub fn revoke(&self) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn is_valid(&self, ticket: u64) -> bool {
-        self.0.load(Ordering::SeqCst) == ticket
+    /// Invalidates `ticket` if it is still the current one; returns whether it was. A later
+    /// dictation's snapshot is left alone.
+    pub fn revoke_if(&self, ticket: SnapshotTicket) -> bool {
+        self.0.compare_exchange(ticket.0, ticket.0 + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    pub fn is_valid(&self, ticket: SnapshotTicket) -> bool {
+        self.0.load(Ordering::SeqCst) == ticket.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn gate_admits_one_holder_and_the_pass_can_change_threads() {
+        static GATE: Gate = Gate::new();
+        static SECOND_IN: AtomicBool = AtomicBool::new(false);
+        let pass = GATE.enter();
+        assert!(GATE.is_busy());
+        let second = std::thread::spawn(|| {
+            let _pass = GATE.enter();
+            SECOND_IN.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!SECOND_IN.load(Ordering::SeqCst), "kept out while the first pass is held");
+
+        // Like a paste handing its pass to the restore thread.
+        let restore = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(pass);
+        });
+        let started = Instant::now();
+        restore.join().unwrap();
+        second.join().unwrap();
+        assert!(SECOND_IN.load(Ordering::SeqCst));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(!GATE.is_busy());
+    }
+
+    #[test]
+    fn tickets_only_the_newest_is_valid() {
+        let tickets = Tickets::new();
+        let a = tickets.issue();
+        assert!(tickets.is_valid(a));
+        let b = tickets.issue();
+        assert!(!tickets.is_valid(a) && tickets.is_valid(b));
+
+        assert!(!tickets.revoke_if(a), "an older dictation can't revoke a newer one's ticket");
+        assert!(tickets.is_valid(b));
+        assert!(tickets.revoke_if(b));
+        assert!(!tickets.is_valid(b));
+        assert!(!tickets.revoke_if(b), "only once");
+
+        let c = tickets.issue();
+        tickets.revoke();
+        assert!(!tickets.is_valid(c));
+        assert_ne!(tickets.issue(), c, "tickets are never reused");
     }
 }

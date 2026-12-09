@@ -215,9 +215,12 @@ fn clipboard_round_trip_preserves_previous_contents() {
     clipboard::restore(owner, &saved).unwrap();
     assert_eq!(clipboard::read_text(owner).as_deref(), Some("original clipboard ✓"));
     // Only the Unicode text was kept; Windows makes the 8-bit versions from it again.
-    let ansi = clipboard::read_format(owner, 1).expect("CF_TEXT available after restore");
+    let ansi = clipboard::read_format(owner, clipboard::CF_TEXT).expect("CF_TEXT available after restore");
     assert!(ansi.starts_with(b"original clipboard "), "{ansi:?}");
-    assert!(clipboard::read_format(owner, 7).is_some(), "CF_OEMTEXT available after restore");
+    assert!(
+        clipboard::read_format(owner, clipboard::CF_OEMTEXT).is_some(),
+        "CF_OEMTEXT available after restore"
+    );
 }
 
 #[test]
@@ -294,12 +297,66 @@ fn paste_reuses_the_snapshot_taken_while_talking() {
         "saved afresh instead of restoring the stale snapshot"
     );
 
-    step("a cancelled dictation keeps no snapshot");
-    snapshot_clipboard(&ui);
-    discard_clipboard_snapshot();
-    pump_for(SNAPSHOT_DELAY + Duration::from_millis(300));
-    pump_until("the snapshot thread", || !PASTE.is_busy());
+    step("cancelling drops the snapshot");
+    let ticket = snapshot_clipboard(&ui);
+    pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
+    discard_clipboard_snapshot(ticket);
     assert!(SNAPSHOT.lock().unwrap().is_none());
+
+    step("cancelling before the snapshot means none is taken");
+    let ticket = snapshot_clipboard(&ui);
+    discard_clipboard_snapshot(ticket);
+    // Long after it would have been saved (a text clipboard takes well under a millisecond).
+    pump_for(SNAPSHOT_DELAY + Duration::from_millis(400));
+    assert!(SNAPSHOT.lock().unwrap().is_none());
+
+    step("an older dictation can't drop a newer one's snapshot");
+    let older = snapshot_clipboard(&ui);
+    let _newer = snapshot_clipboard(&ui);
+    pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
+    discard_clipboard_snapshot(older);
+    assert!(SNAPSHOT.lock().unwrap().is_some(), "the newer dictation keeps its snapshot");
+    let inserted = insert_and_read(&ui, InsertMethod::Paste, &["Snapshot three. "]).unwrap();
+    assert_eq!(inserted, "Snapshot three. ");
+    assert!(SNAPSHOT.lock().unwrap().is_none(), "dropped after use");
+}
+
+#[test]
+fn background_save_renders_delayed_formats() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("background_save_delayed");
+    // Our own window offers text with delayed rendering, like Office or a browser would.
+    let ui = create_ui(false, false).unwrap();
+    let owner = ui.hwnd();
+    if clipboard::offer_text(owner, "rendered on request").is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+    step("save in the background while this thread renders");
+    let worker = {
+        let owner = owner as usize;
+        std::thread::spawn(move || clipboard::save_yielding(owner as HWND).map(|s| s.map(|s| s.is_current())))
+    };
+    pump_until("the background save", || worker.is_finished());
+    let current = worker.join().unwrap().unwrap();
+    assert_eq!(current, Some(true), "rendering for us between the gaps isn't mistaken for a change");
+
+    step("a copy made after the snapshot makes it stale");
+    let saved = clipboard::save_yielding(owner).unwrap().unwrap();
+    clipboard::set_text(owner, "copied meanwhile").unwrap();
+    assert!(!saved.is_current(), "the paste would save afresh");
+    clipboard::restore(owner, &saved).unwrap();
+    assert_eq!(clipboard::read_text(owner).as_deref(), Some("rendered on request"));
+}
+
+/// The clipboard holds `dib` as CF_DIB, byte for byte.
+fn assert_screenshot_intact(owner: HWND, dib: &[u8], after: &str) {
+    const CF_DIB: u32 = 8;
+    let now = clipboard::read_format(owner, CF_DIB).unwrap_or_else(|| panic!("{after}: no CF_DIB"));
+    // GlobalSize may round the allocation up; everything we put in must be there unchanged.
+    assert!(now.len() >= dib.len(), "{after}: {} of {} bytes", now.len(), dib.len());
+    assert_eq!(now[..40], dib[..40], "{after}: header");
+    assert!(now[..dib.len()] == dib[..], "{after}: pixels differ");
 }
 
 #[test]
@@ -314,10 +371,7 @@ fn paste_with_a_screenshot_on_the_clipboard() {
         eprintln!("SKIPPED: no clipboard");
         return;
     }
-    let restored = |what: &str| {
-        let now = clipboard::read_format(owner, CF_DIB).expect("CF_DIB restored");
-        assert!(now.len() >= dib.len() && now[..dib.len()] == dib[..], "{what}: the screenshot restored");
-    };
+    let restored = |after: &str| assert_screenshot_intact(owner, &dib, after);
     step("what saving and restoring cost");
     let started = Instant::now();
     let saved = clipboard::save(owner).unwrap();
@@ -341,7 +395,8 @@ fn paste_with_a_screenshot_on_the_clipboard() {
     pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
     let (inserted, reused) = insert_and_read_timed(&ui, InsertMethod::Paste, &["Snapshot. "]).unwrap();
     assert_eq!(inserted, "Snapshot. ");
-    restored("snapshot");
+    assert!(SNAPSHOT.lock().unwrap().is_none(), "dropped after use");
+    restored("paste with the snapshot");
     eprintln!(
         "TIMING (33 MB screenshot on the clipboard): save {save:.0?}, restore {restore:.0?}; \
          paste until read: {fresh:.0?} saving then, {reused:.0?} with the snapshot \
