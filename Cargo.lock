@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "dictum"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "dictum-engine"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "claxon",
