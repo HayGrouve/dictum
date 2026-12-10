@@ -138,27 +138,61 @@ fn window_text(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
-/// Inserts on a helper thread (as the app does) while this thread pumps the edit control.
-fn insert_and_read(method: InsertMethod, text: &str) -> Option<String> {
-    let ui = create_ui(false, false).unwrap();
+/// Pumps this thread's messages until `done`: clipboard work on other threads may be waiting on
+/// a message to a window this thread owns.
+fn pump_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        pump_for(Duration::from_millis(10));
+    }
+}
+
+/// Inserts each text in turn on a helper thread (as the app's output thread does) while this
+/// thread pumps the edit control, waits for the clipboard restore, and returns what arrived.
+fn insert_and_read(ui: &Ui, method: InsertMethod, texts: &[&str]) -> Option<String> {
+    insert_and_read_timed(ui, method, texts).map(|(text, _)| text)
+}
+
+/// [`insert_and_read`], plus how long the inserts took (what the user waits for).
+fn insert_and_read_timed(ui: &Ui, method: InsertMethod, texts: &[&str]) -> Option<(String, Duration)> {
     step("focus an edit control");
     let edit = focused_edit()?;
     step("insert");
     let worker = {
         let ui = ui.clone();
-        let text = text.to_string();
-        std::thread::spawn(move || insert_text(&ui, &text, method, true))
+        let texts: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            texts.iter().try_for_each(|text| insert_text(&ui, text, method, true)).map(|()| started.elapsed())
+        })
     };
-    // Keep pumping while joining: the worker may be waiting on a message to this thread.
-    while !worker.is_finished() {
-        pump_for(Duration::from_millis(20));
-    }
-    worker.join().unwrap().unwrap();
+    pump_until("the insert", || worker.is_finished());
+    let took = worker.join().unwrap().unwrap();
+    step("wait for the clipboard restore");
+    pump_until("the clipboard restore", || !PASTE.is_busy());
     step("read back");
     pump_for(Duration::from_millis(200));
     let result = window_text(edit);
     unsafe { DestroyWindow(edit) };
-    Some(result)
+    Some((result, took))
+}
+
+/// A 4K, 32-bit screenshot as CF_DIB data (about 33 MB).
+fn screenshot_dib() -> Vec<u8> {
+    let (width, height) = (3840i32, 2160i32);
+    let pixels = (width * height * 4) as usize;
+    let mut dib = Vec::with_capacity(40 + pixels);
+    for field in [40u32.to_le_bytes(), width.to_le_bytes(), height.to_le_bytes()] {
+        dib.extend_from_slice(&field);
+    }
+    dib.extend_from_slice(&1u16.to_le_bytes()); // planes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+    dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    dib.extend_from_slice(&(pixels as u32).to_le_bytes());
+    dib.extend_from_slice(&[0; 16]); // resolution, palette
+    dib.extend((0..pixels).map(|i| (i % 251) as u8));
+    dib
 }
 
 #[test]
@@ -180,6 +214,13 @@ fn clipboard_round_trip_preserves_previous_contents() {
     step("restore");
     clipboard::restore(owner, &saved).unwrap();
     assert_eq!(clipboard::read_text(owner).as_deref(), Some("original clipboard ✓"));
+    // Only the Unicode text was kept; Windows makes the 8-bit versions from it again.
+    let ansi = clipboard::read_format(owner, clipboard::CF_TEXT).expect("CF_TEXT available after restore");
+    assert!(ansi.starts_with(b"original clipboard "), "{ansi:?}");
+    assert!(
+        clipboard::read_format(owner, clipboard::CF_OEMTEXT).is_some(),
+        "CF_OEMTEXT available after restore"
+    );
 }
 
 #[test]
@@ -192,12 +233,175 @@ fn paste_inserts_text_and_restores_clipboard() {
         return;
     }
     let text = "Hello from Dictum — ünïcödé ✓, line one. ";
-    let Some(inserted) = insert_and_read(InsertMethod::Paste, text) else {
+    let ui = create_ui(false, false).unwrap();
+    let Some(inserted) = insert_and_read(&ui, InsertMethod::Paste, &[text]) else {
         eprintln!("SKIPPED: no interactive desktop");
         return;
     };
     assert_eq!(inserted, text);
     assert_eq!(clipboard::read_text(owner).as_deref(), Some("keep me"), "clipboard restored");
+}
+
+#[test]
+fn back_to_back_pastes_wait_for_the_restore() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("back_to_back_pastes");
+    let ui = create_ui(false, false).unwrap();
+    if clipboard::set_text(ui.hwnd(), "keep me too").is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+    // The second paste must not save the first one's text as "the previous clipboard".
+    let Some(inserted) = insert_and_read(&ui, InsertMethod::Paste, &["First. ", "Second. "]) else {
+        eprintln!("SKIPPED: no interactive desktop");
+        return;
+    };
+    assert_eq!(inserted, "First. Second. ");
+    assert_eq!(clipboard::read_text(ui.hwnd()).as_deref(), Some("keep me too"), "clipboard restored");
+}
+
+#[test]
+fn paste_reuses_the_snapshot_taken_while_talking() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("paste_reuses_snapshot");
+    let ui = create_ui(false, false).unwrap();
+    let owner = ui.hwnd();
+    if clipboard::set_text(owner, "before dictation").is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+
+    step("snapshot while talking");
+    snapshot_clipboard(&ui);
+    pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
+    // Mark the copy: if the paste restores this text, it used the snapshot instead of saving.
+    clipboard::replace_saved_text(SNAPSHOT.lock().unwrap().as_mut().unwrap(), "from the snapshot");
+    let Some(inserted) = insert_and_read(&ui, InsertMethod::Paste, &["Snapshot one. "]) else {
+        eprintln!("SKIPPED: no interactive desktop");
+        return;
+    };
+    assert_eq!(inserted, "Snapshot one. ");
+    assert_eq!(clipboard::read_text(owner).as_deref(), Some("from the snapshot"), "snapshot reused");
+    assert!(SNAPSHOT.lock().unwrap().is_none(), "dropped after use");
+
+    step("clipboard changes after the snapshot");
+    clipboard::set_text(owner, "before dictation").unwrap();
+    snapshot_clipboard(&ui);
+    pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
+    clipboard::set_text(owner, "copied while talking").unwrap();
+    let inserted = insert_and_read(&ui, InsertMethod::Paste, &["Snapshot two. "]).unwrap();
+    assert_eq!(inserted, "Snapshot two. ");
+    assert_eq!(
+        clipboard::read_text(owner).as_deref(),
+        Some("copied while talking"),
+        "saved afresh instead of restoring the stale snapshot"
+    );
+
+    step("cancelling drops the snapshot");
+    let ticket = snapshot_clipboard(&ui);
+    pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
+    discard_clipboard_snapshot(ticket);
+    assert!(SNAPSHOT.lock().unwrap().is_none());
+
+    step("cancelling before the snapshot means none is taken");
+    let ticket = snapshot_clipboard(&ui);
+    discard_clipboard_snapshot(ticket);
+    // Long after it would have been saved (a text clipboard takes well under a millisecond).
+    pump_for(SNAPSHOT_DELAY + Duration::from_millis(400));
+    assert!(SNAPSHOT.lock().unwrap().is_none());
+
+    step("an older dictation can't drop a newer one's snapshot");
+    let older = snapshot_clipboard(&ui);
+    let _newer = snapshot_clipboard(&ui);
+    pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
+    discard_clipboard_snapshot(older);
+    assert!(SNAPSHOT.lock().unwrap().is_some(), "the newer dictation keeps its snapshot");
+    let inserted = insert_and_read(&ui, InsertMethod::Paste, &["Snapshot three. "]).unwrap();
+    assert_eq!(inserted, "Snapshot three. ");
+    assert!(SNAPSHOT.lock().unwrap().is_none(), "dropped after use");
+}
+
+#[test]
+fn background_save_renders_delayed_formats() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("background_save_delayed");
+    // Our own window offers text with delayed rendering, like Office or a browser would.
+    let ui = create_ui(false, false).unwrap();
+    let owner = ui.hwnd();
+    if clipboard::offer_text(owner, "rendered on request").is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+    step("save in the background while this thread renders");
+    let worker = {
+        let owner = owner as usize;
+        std::thread::spawn(move || clipboard::save_yielding(owner as HWND).map(|s| s.map(|s| s.is_current())))
+    };
+    pump_until("the background save", || worker.is_finished());
+    let current = worker.join().unwrap().unwrap();
+    assert_eq!(current, Some(true), "rendering for us between the gaps isn't mistaken for a change");
+
+    step("a copy made after the snapshot makes it stale");
+    let saved = clipboard::save_yielding(owner).unwrap().unwrap();
+    clipboard::set_text(owner, "copied meanwhile").unwrap();
+    assert!(!saved.is_current(), "the paste would save afresh");
+    clipboard::restore(owner, &saved).unwrap();
+    assert_eq!(clipboard::read_text(owner).as_deref(), Some("rendered on request"));
+}
+
+const CF_DIB: u32 = 8;
+
+/// The clipboard holds `dib` as CF_DIB, byte for byte.
+fn assert_screenshot_intact(owner: HWND, dib: &[u8], after: &str) {
+    let now = clipboard::read_format(owner, CF_DIB).unwrap_or_else(|| panic!("{after}: no CF_DIB"));
+    // GlobalSize may round the allocation up; everything we put in must be there unchanged.
+    assert!(now.len() >= dib.len(), "{after}: {} of {} bytes", now.len(), dib.len());
+    assert_eq!(now[..40], dib[..40], "{after}: header");
+    assert!(now[..dib.len()] == dib[..], "{after}: pixels differ");
+}
+
+#[test]
+fn paste_with_a_screenshot_on_the_clipboard() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("paste_with_a_screenshot");
+    let ui = create_ui(false, false).unwrap();
+    let owner = ui.hwnd();
+    let dib = screenshot_dib();
+    if clipboard::set_raw(owner, CF_DIB, &dib).is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+    let restored = |after: &str| assert_screenshot_intact(owner, &dib, after);
+    step("what saving and restoring cost");
+    let started = Instant::now();
+    let saved = clipboard::save(owner).unwrap();
+    let save = started.elapsed();
+    let started = Instant::now();
+    clipboard::restore(owner, &saved).unwrap();
+    let restore = started.elapsed();
+    drop(saved);
+    restored("plain restore");
+
+    step("paste, saving at paste time");
+    let Some((inserted, fresh)) = insert_and_read_timed(&ui, InsertMethod::Paste, &["Fresh. "]) else {
+        eprintln!("SKIPPED: no interactive desktop");
+        return;
+    };
+    assert_eq!(inserted, "Fresh. ");
+    restored("fresh save");
+
+    step("paste with the snapshot");
+    snapshot_clipboard(&ui);
+    pump_until("the snapshot", || SNAPSHOT.lock().unwrap().is_some());
+    let (inserted, reused) = insert_and_read_timed(&ui, InsertMethod::Paste, &["Snapshot. "]).unwrap();
+    assert_eq!(inserted, "Snapshot. ");
+    assert!(SNAPSHOT.lock().unwrap().is_none(), "dropped after use");
+    restored("paste with the snapshot");
+    eprintln!(
+        "TIMING (33 MB screenshot on the clipboard): save {save:.0?}, restore {restore:.0?}; \
+         paste until read: {fresh:.0?} saving then, {reused:.0?} with the snapshot \
+         (the 30 ms margin and the restore happen after the paste returns)"
+    );
 }
 
 #[test]
@@ -207,7 +411,8 @@ fn typing_inserts_text_without_touching_clipboard() {
     let owner = create_message_window().unwrap();
     let _ = clipboard::set_text(owner, "untouched");
     let text = "Typed by Dictum: ünïcödé ✓ 😀 ";
-    let Some(inserted) = insert_and_read(InsertMethod::Type, text) else {
+    let ui = create_ui(false, false).unwrap();
+    let Some(inserted) = insert_and_read(&ui, InsertMethod::Type, &[text]) else {
         eprintln!("SKIPPED: no interactive desktop");
         return;
     };

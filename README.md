@@ -102,35 +102,44 @@ After editing the file by hand, use *Restart* in the menu.
 ## Performance
 
 Measured by `cargo test --release -p dictum-engine --test accuracy` (same results in CI on
-Windows, macOS and Linux):
+Windows, macOS and Linux) and `--test latency` (release → text ready, replayed on a virtual
+clock with real transcription times):
 
 | | |
 | --- | --- |
 | Accuracy (LibriSpeech dev-clean sample + JFK) | **2.5 % WER** |
 | Speed (4 vCPU slice of a Ryzen 5 5600G, WSL) | **~19× faster than real time** on CPU (11 s of speech → 0.57 s) |
 | Speed (GitHub's Windows runner, only 2 vCPUs) | ~6× faster than real time (11 s → 1.9 s) |
-| Text ready after you release the key, typical dictation | **≈ 0 ms** (measured 12–615 µs) — transcribed speculatively while you pause |
-| 150 s continuous dictation | split at pauses and transcribed while you talk; ≈ 0 ms left at release, 3.1 % WER |
+| Text ready after you release the key (median of 13 dictations) | **≈ 0 ms** if you let go ≥ 1 s after the last word; **≈ 0.15–0.3 s** if you let go 250–400 ms after it (≈ 0.3–0.4 s without early speculation; letting go sooner gains little); slowest ~0.6–0.9 s; slower machines take longer |
+| 150 s continuous dictation | split at pauses and transcribed while you talk; ≈ 0 ms left at release, 2.5 % WER |
 
 Inference speed scales with physical cores (ONNX Runtime uses one thread per core by default;
-override with `threads`). Speculation makes it matter little for typical dictation: the text is
-usually ready before you let go of the key.
+override with `threads`). Speculation makes it matter less for typical dictation: most of the
+work is done while you talk, leaving ≈ 0.15–0.3 s if you let go a quarter of a second after
+the last word, and none if you wait a second.
 
 How: the model stays loaded and warmed up; the microphone stream stays open but paused (so
 starting costs milliseconds and Windows doesn't show the mic as in use); Silero VAD trims silence
-and finds pauses; each pause triggers a speculative transcription whose result is reused if you
-release without saying more, and cancelled mid-inference if you keep talking. See
+and finds pauses; each pause (from ~150–250 ms after the last word) triggers a speculative
+transcription whose result is reused if you release without saying more, and cancelled
+mid-inference if you keep talking (in a long stretch of speech, a short pause counts only once a
+quarter more has been said since the last one, so the extra work stays bounded). If you say more
+after a pause of a second or more, only that last part is left to transcribe at release (if it
+is at most half of the speech). See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Privacy
 
 Audio never leaves the machine and is never written to disk. Dictated text is never logged.
 The one exception is the optional polish hotkey: its dictations' text (never audio) is sent to
-Anthropic's API, along with your `vocabulary` and `instructions`. Without `[polish]` set up,
-nothing is sent anywhere.
+Anthropic's API, along with your `vocabulary` and `instructions`. To save time, a polished
+dictation also connects to the API shortly after it starts (an empty request with just your key). Without
+`[polish]` set up, nothing is sent anywhere.
 When pasting, your previous clipboard contents (all formats) are put back and the dictated text
 stays out of clipboard history: Windows is told to exclude it from clipboard history and cloud
-clipboard, and on macOS it is marked transient so clipboard managers skip it.
+clipboard, and on macOS it is marked transient so clipboard managers skip it. To paste faster,
+Dictum copies your clipboard into memory shortly after you start talking; that copy never leaves
+the app or touches disk, and is dropped once the paste is done or the dictation is cancelled.
 
 ## Installing
 

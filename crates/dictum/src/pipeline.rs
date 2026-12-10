@@ -5,15 +5,19 @@
 //!                resample → VAD → segmenter               transcribe / reuse speculation
 //! ```
 //!
-//! While recording, finished segments are transcribed immediately and every pause triggers a
-//! speculative transcription of "everything so far". When the hotkey is released the final
-//! segment usually matches the last speculation, so its text is already there. Superseded
-//! speculations are skipped, or interrupted mid-inference if they are already running.
+//! While recording, finished segments are transcribed immediately and every pause (from ~200 ms
+//! after the last word) triggers a speculative transcription of "everything so far". When the
+//! hotkey is released the final segment usually matches the last speculation, so its text is
+//! already there; if more was said after a long enough pause, the final segment is cut there and
+//! only the rest is transcribed. Superseded speculations are skipped, or interrupted
+//! mid-inference if they are already running.
 //!
-//! Dictations started with the polish hotkey also send each pause's full text to the
-//! [`Polisher`]; if nothing more is said, that rewrite is the one the output waits for.
+//! Dictations started with the polish hotkey also send the full text to the [`Polisher`] once a
+//! pause gets long (`LongPause`, ~450 ms); if nothing more is said, that rewrite is the one the
+//! output waits for.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +25,8 @@ use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender};
 use dictum_engine::text::{self, TextOptions};
 use dictum_engine::{
-    FinalSegment, Interrupt, Parakeet, Resampler, SegmentEvent, SegmentKey, Segmenter, SegmenterConfig, Vad,
+    FinalSegment, Interrupt, Parakeet, Resampler, SegmentKey, Segmenter, SegmenterConfig, Speculator, Step,
+    Vad,
 };
 
 use crate::hotkey::Style;
@@ -68,13 +73,20 @@ pub enum Job {
         generation: u64,
         segment: FinalSegment,
     },
+    /// The pause speculated on with this key got long: time to start polishing its text.
+    PolishAhead {
+        session: SessionId,
+        key: SegmentKey,
+    },
     Segment {
         session: SessionId,
         segment: FinalSegment,
     },
     Finish {
         session: SessionId,
-        segment: Option<FinalSegment>,
+        segments: Vec<FinalSegment>,
+        /// When the hotkey was released.
+        released: Instant,
     },
     Abort {
         session: SessionId,
@@ -88,20 +100,71 @@ pub struct Done {
     pub text: Option<String>,
     /// The rewrite of `text` to insert instead, once it arrives (polish hotkey only).
     pub polish: Option<Pending>,
-    /// Time from the end of the recording to the text being ready.
+    /// Time from the hotkey's release to the text being ready.
     pub latency: Duration,
+    pub speculation: Speculation,
 }
 
-/// Coordinates speculative jobs between the controller and the worker.
+/// Whether the final text came from a speculative transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Speculation {
+    /// A final segment's text was transcribed before the release.
+    Hit,
+    /// A speculative transcript was ready, but what was said differs from it.
+    Miss,
+    /// No speculative transcript was ready (no pause before the release, or it was superseded).
+    None,
+}
+
+impl fmt::Display for Speculation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Hit => "speculation hit",
+            Self::Miss => "speculation miss",
+            Self::None => "no speculation",
+        })
+    }
+}
+
+/// Coordinates speculative jobs between the controller and the worker, and holds their
+/// transcripts.
 pub struct SpecControl {
     state: Mutex<SpecState>,
     interrupt: Interrupt,
 }
 
+/// A speculation, queued or running, that something is sure to reuse.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    session: SessionId,
+    generation: u64,
+    /// The key of the part before a pause the ending can be cut at: replaced by the session's
+    /// next cut point, released when the ending isn't cut there. `None`: an early segment or
+    /// `Finish` reuses it.
+    cut: Option<SegmentKey>,
+}
+
 #[derive(Default)]
 struct SpecState {
     generation: u64,
-    running: bool,
+    /// The latest generation the worker has taken up (run or skipped): jobs arrive in order.
+    taken: u64,
+    /// Generation of the speculation being transcribed.
+    running: Option<u64>,
+    /// Never skipped or interrupted. An entry goes once the worker is done with it.
+    kept: Vec<Kept>,
+    /// Speculative transcripts (never empty) since the session's last early segment.
+    transcripts: HashMap<(SessionId, SegmentKey), String>,
+}
+
+impl SpecState {
+    fn is_kept(&self, generation: u64) -> bool {
+        self.kept.iter().any(|k| k.generation == generation)
+    }
+
+    fn drop_cut(&mut self, session: SessionId) {
+        self.kept.retain(|k| k.session != session || k.cut.is_none());
+    }
 }
 
 impl SpecControl {
@@ -109,29 +172,108 @@ impl SpecControl {
         Ok(Arc::new(Self { state: Mutex::default(), interrupt: Interrupt::new()? }))
     }
 
-    /// Invalidates every queued or running speculation; returns the new generation.
+    /// Invalidates every queued or running speculation (except kept ones); returns the new
+    /// generation.
     fn supersede(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.generation += 1;
-        if state.running {
+        self.interrupt_if_useless(&state);
+        state.generation
+    }
+
+    /// Interrupts the running speculation if it is neither the latest nor kept.
+    fn interrupt_if_useless(&self, state: &SpecState) {
+        if state.running.is_some_and(|g| g != state.generation && !state.is_kept(g)) {
             self.interrupt.trigger();
         }
-        state.generation
+    }
+
+    /// Invalidates every queued or running speculation of `session`, kept or not (and those of
+    /// other sessions that are not kept).
+    fn abandon(&self, session: SessionId) {
+        self.state.lock().unwrap().kept.retain(|k| k.session != session);
+        self.supersede();
+    }
+
+    /// Keeps the latest speculation, of `session`, whatever comes next: an early segment or
+    /// `Finish` will reuse it.
+    fn keep(&self, session: SessionId) {
+        let mut state = self.state.lock().unwrap();
+        Self::push(&mut state, session, None);
+    }
+
+    /// Keeps the latest speculation, of `session` and with `key`, as the part before the pause
+    /// the ending can be cut at, instead of the previous cut point's.
+    fn keep_for_cut(&self, session: SessionId, key: SegmentKey) {
+        let mut state = self.state.lock().unwrap();
+        state.drop_cut(session);
+        Self::push(&mut state, session, Some(key));
+        self.interrupt_if_useless(&state);
+    }
+
+    fn push(state: &mut SpecState, session: SessionId, cut: Option<SegmentKey>) {
+        let generation = state.generation;
+        // Unless the worker is already done with it.
+        if generation > state.taken || state.running == Some(generation) {
+            state.kept.push(Kept { session, generation, cut });
+        }
+    }
+
+    /// The ending won't be cut at `session`'s cut point: stops keeping its speculation.
+    fn release_cut(&self, session: SessionId) {
+        let mut state = self.state.lock().unwrap();
+        state.drop_cut(session);
+        self.interrupt_if_useless(&state);
     }
 
     /// Worker side: claims the right to run a speculation of `generation`.
     fn begin(&self, generation: u64) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.generation != generation {
+        state.taken = generation;
+        // Kept speculations before this one have been run.
+        state.kept.retain(|k| k.generation >= generation);
+        if state.generation != generation && !state.is_kept(generation) {
             return false;
         }
-        state.running = true;
+        state.running = Some(generation);
         self.interrupt.reset();
         true
     }
 
-    fn end(&self) {
-        self.state.lock().unwrap().running = false;
+    /// Worker side: the running speculation is over, with this transcript if it produced one.
+    /// One step, so the controller never sees it neither kept nor ready.
+    fn end(&self, transcript: Option<(SessionId, SegmentKey, String)>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(generation) = state.running.take() {
+            state.kept.retain(|k| k.generation != generation);
+        }
+        if let Some((session, key, text)) = transcript {
+            state.transcripts.insert((session, key), text);
+        }
+    }
+
+    fn is_ready(&self, session: SessionId, key: SegmentKey) -> bool {
+        self.state.lock().unwrap().transcripts.contains_key(&(session, key))
+    }
+
+    /// Whether a speculative transcript of `key` is done, or kept for the cut and so sure to be
+    /// unless it comes to nothing.
+    fn will_be_ready(&self, session: SessionId, key: SegmentKey) -> bool {
+        let state = self.state.lock().unwrap();
+        state.transcripts.contains_key(&(session, key))
+            || state.kept.iter().any(|k| k.session == session && k.cut == Some(key))
+    }
+
+    fn transcript(&self, session: SessionId, key: SegmentKey) -> Option<String> {
+        self.state.lock().unwrap().transcripts.get(&(session, key)).cloned()
+    }
+
+    fn has_transcripts(&self, session: SessionId) -> bool {
+        self.state.lock().unwrap().transcripts.keys().any(|&(s, _)| s == session)
+    }
+
+    fn forget(&self, session: SessionId) {
+        self.state.lock().unwrap().transcripts.retain(|&(s, _), _| s != session);
     }
 }
 
@@ -140,8 +282,7 @@ struct Recording {
     session: SessionId,
     resampler: Resampler,
     segmenter: Segmenter,
-    /// Key of the last speculation sent for this recording.
-    speculated: Option<SegmentKey>,
+    speculator: Speculator,
     resampled: Vec<f32>,
     samples: u64,
 }
@@ -195,7 +336,7 @@ impl Dictation {
             session,
             resampler: Resampler::new(input_rate),
             segmenter: Segmenter::new(self.segmenter.clone()),
-            speculated: None,
+            speculator: Speculator::new(),
             resampled: Vec::new(),
             samples: 0,
         });
@@ -217,42 +358,58 @@ impl Dictation {
         let events = rec.segmenter.push(&rec.resampled, self.vad.as_mut())?;
         let session = rec.session;
         for event in events {
-            match event {
-                SegmentEvent::Pause(segment) => {
+            match rec.speculator.step(event) {
+                Some(Step::Speculate(segment)) => {
                     let generation = self.spec.supersede();
-                    rec.speculated = Some(segment.key);
                     send(&self.jobs, Job::Speculate { session, generation, segment });
                 }
-                SegmentEvent::Segment(segment) => {
-                    if rec.speculated.take() != Some(segment.key) {
+                Some(Step::Polish(key)) => send(&self.jobs, Job::PolishAhead { session, key }),
+                Some(Step::KeepForCut(key)) => self.spec.keep_for_cut(session, key),
+                Some(Step::Segment { segment, reuses }) => {
+                    // The ending will start after this segment: no cut before it.
+                    self.spec.release_cut(session);
+                    if reuses {
+                        self.spec.keep(session);
+                    } else {
                         self.spec.supersede();
                     }
                     send(&self.jobs, Job::Segment { session, segment });
                 }
+                None => {}
             }
         }
         Ok(())
     }
 
-    /// Ends the recording and asks the worker for the final text.
-    pub fn stop(&mut self) -> Result<Stopped> {
+    /// Ends the recording (the hotkey was released at `released`) and asks the worker for the
+    /// final text.
+    pub fn stop(&mut self, released: Instant) -> Result<Stopped> {
         let Some(mut rec) = self.current.take() else { return Ok(Stopped::NoSpeech) };
         rec.resampled.clear();
         rec.resampler.flush(&mut rec.resampled);
         rec.segmenter.push(&rec.resampled, None)?;
-        let segment = rec.segmenter.finish(self.vad.as_mut())?;
-        if segment.as_ref().map(|s| s.key) != rec.speculated {
+        let ending = rec.segmenter.finish(self.vad.as_mut())?;
+        let session = rec.session;
+        let (segments, useless) = rec.speculator.end(ending, |key| self.spec.will_be_ready(session, key));
+        if useless {
             self.spec.supersede();
+        } else {
+            // The next recording's pauses must not interrupt what `Finish` will reuse.
+            self.spec.keep(session);
         }
-        let heard = segment.is_some() || rec.segmenter.heard_speech();
-        send(&self.jobs, Job::Finish { session: rec.session, segment });
+        if segments.len() < 2 {
+            // Not cut: the part before the pause is not needed.
+            self.spec.release_cut(session);
+        }
+        let heard = !segments.is_empty() || rec.segmenter.heard_speech();
+        send(&self.jobs, Job::Finish { session: rec.session, segments, released });
         Ok(if heard { Stopped::Pending(rec.session) } else { Stopped::NoSpeech })
     }
 
     /// Discards the recording and any work queued for it.
     pub fn cancel(&mut self) {
         if let Some(rec) = self.current.take() {
-            self.spec.supersede();
+            self.spec.abandon(rec.session);
             send(&self.jobs, Job::Abort { session: rec.session });
         }
     }
@@ -267,14 +424,13 @@ fn send(jobs: &Sender<Job>, job: Job) {
 struct SessionState {
     style: Style,
     parts: Vec<String>,
-    speculation: Option<(SegmentKey, String)>,
     /// Rewrite of the latest speculative text, started before the release.
     polish: Option<Pending>,
 }
 
 impl Default for SessionState {
     fn default() -> Self {
-        Self { style: Style::Plain, parts: Vec::new(), speculation: None, polish: None }
+        Self { style: Style::Plain, parts: Vec::new(), polish: None }
     }
 }
 
@@ -318,35 +474,62 @@ impl<T: Transcriber> Worker<T> {
                     return None; // superseded while queued
                 }
                 let result = self.transcriber.transcribe(&segment.audio, Some(&self.spec.interrupt));
-                self.spec.end();
-                match result {
-                    Ok(Some(text)) => {
-                        let state = self.sessions.entry(session).or_default();
-                        state.speculation = Some((segment.key, text.clone()));
-                        self.polish_ahead(session, text);
+                let text = match result {
+                    // Nothing recognised in speech is the model failing on a truncated sentence
+                    // now and then: the final text is better transcribed again.
+                    Ok(Some(text)) if text.trim().is_empty() => {
+                        log::debug!("empty speculation dropped");
+                        None
                     }
-                    Ok(None) => log::debug!("speculation superseded mid-run"),
-                    Err(e) => log::warn!("speculative transcription failed: {e:#}"),
+                    Ok(Some(text)) => Some(text),
+                    Ok(None) => {
+                        log::debug!("speculation superseded mid-run");
+                        None
+                    }
+                    Err(e) => {
+                        log::warn!("speculative transcription failed: {e:#}");
+                        None
+                    }
+                };
+                self.spec.end(text.map(|text| (session, segment.key, text)));
+                None
+            }
+            Job::PolishAhead { session, key } => {
+                if let Some(text) = self.spec.transcript(session, key) {
+                    self.polish_ahead(session, text);
                 }
                 None
             }
             Job::Segment { session, segment } => {
-                let text = self.text_for(session, &segment);
-                let state = self.sessions.entry(session).or_default();
-                state.parts.push(text);
+                let (text, _) = self.text_for(session, &segment);
+                self.sessions.entry(session).or_default().parts.push(text);
+                // Later segments start after this one: earlier speculations are of no further use.
+                self.spec.forget(session);
                 None
             }
-            Job::Finish { session, segment } => {
-                let started = Instant::now();
-                if let Some(segment) = &segment {
-                    let text = self.text_for(session, segment);
+            Job::Finish { session, mut segments, released } => {
+                let mut speculation =
+                    if self.spec.has_transcripts(session) { Speculation::Miss } else { Speculation::None };
+                if let [before, after] = &segments[..]
+                    && !self.spec.is_ready(session, before.key)
+                {
+                    // Cut for a speculation that came to nothing: transcribe it all in one go.
+                    segments = vec![FinalSegment::rejoin(before, after)];
+                }
+                for segment in &segments {
+                    let (text, reused) = self.text_for(session, segment);
+                    if reused {
+                        speculation = Speculation::Hit;
+                    }
                     self.sessions.entry(session).or_default().parts.push(text);
                 }
+                self.spec.forget(session);
                 let state = self.sessions.remove(&session).unwrap_or_default();
                 let joined = text::join_segments(state.parts);
                 let mut processed = text::process(&joined, &self.text);
                 if processed.is_empty() {
-                    return Some(Done { session, text: None, polish: None, latency: started.elapsed() });
+                    let latency = released.elapsed();
+                    return Some(Done { session, text: None, polish: None, latency, speculation });
                 }
                 let polish = match &self.polisher {
                     Some(polisher) if state.style == Style::Polish => {
@@ -354,23 +537,30 @@ impl<T: Transcriber> Worker<T> {
                             Some(pending) if pending.input() == processed => pending,
                             _ => polisher.start(processed.clone()),
                         };
-                        Some(pending.until(started + polisher.timeout()))
+                        Some(pending.until(released + polisher.timeout()))
                     }
                     _ => None,
                 };
                 if self.trailing_space && !processed.ends_with(char::is_whitespace) {
                     processed.push(' ');
                 }
-                Some(Done { session, text: Some(processed), polish, latency: started.elapsed() })
+                Some(Done {
+                    session,
+                    text: Some(processed),
+                    polish,
+                    latency: released.elapsed(),
+                    speculation,
+                })
             }
             Job::Abort { session } => {
                 self.sessions.remove(&session);
+                self.spec.forget(session);
                 None
             }
         }
     }
 
-    /// Starts rewriting the text the dictation would have if it ended at this pause, where
+    /// Starts rewriting the text the dictation would have if it ended at this (long) pause, where
     /// `last` is the speculative transcript of the final segment.
     fn polish_ahead(&mut self, session: SessionId, last: String) {
         let Some(polisher) = &self.polisher else { return };
@@ -386,21 +576,20 @@ impl<T: Transcriber> Worker<T> {
         state.polish = Some(polisher.start(processed));
     }
 
-    /// Text of a segment, reusing the session's speculation when it covered exactly this audio.
-    fn text_for(&mut self, session: SessionId, segment: &FinalSegment) -> String {
-        let state = self.sessions.entry(session).or_default();
-        if let Some((key, text)) = state.speculation.take()
-            && key == segment.key
-        {
-            return text;
+    /// Text of a segment, reusing a speculative transcript of the same speech; the flag says
+    /// whether it did.
+    fn text_for(&mut self, session: SessionId, segment: &FinalSegment) -> (String, bool) {
+        if let Some(text) = self.spec.transcript(session, segment.key) {
+            return (text, true);
         }
-        match self.transcriber.transcribe(&segment.audio, None) {
+        let text = match self.transcriber.transcribe(&segment.audio, None) {
             Ok(text) => text.unwrap_or_default(),
             Err(e) => {
                 log::error!("transcription failed: {e:#}");
                 String::new()
             }
-        }
+        };
+        (text, false)
     }
 }
 
@@ -415,12 +604,18 @@ mod tests {
     struct Calls {
         speculative: AtomicUsize,
         direct: AtomicUsize,
+        /// Samples of each transcription after the release.
+        direct_samples: Mutex<Vec<usize>>,
     }
 
-    /// Returns "w<number of samples>"; can block the first speculation until it is interrupted.
+    /// Returns "w<number of samples>"; can block the first speculation until it is interrupted,
+    /// make every speculation take a while (and stop early if interrupted), or return nothing
+    /// for speculations.
     struct Fake {
         calls: Arc<Calls>,
         block_first_speculation: bool,
+        speculation_takes: Duration,
+        empty_speculations: bool,
     }
 
     impl Transcriber for Fake {
@@ -436,9 +631,20 @@ mod tests {
                         }
                         return Ok(None);
                     }
+                    let done = Instant::now() + self.speculation_takes;
+                    while Instant::now() < done {
+                        if interrupt.is_triggered() {
+                            return Ok(None);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if self.empty_speculations {
+                        return Ok(Some(String::new()));
+                    }
                 }
                 None => {
                     self.calls.direct.fetch_add(1, Ordering::SeqCst);
+                    self.calls.direct_samples.lock().unwrap().push(audio.len());
                 }
             }
             Ok(Some(format!("w{}", audio.len())))
@@ -463,11 +669,24 @@ mod tests {
     }
 
     fn rig_with(block_first_speculation: bool, polisher: Option<Arc<Polisher>>) -> Rig {
+        rig_full(block_first_speculation, Duration::ZERO, polisher)
+    }
+
+    fn rig_full(
+        block_first_speculation: bool,
+        speculation_takes: Duration,
+        polisher: Option<Arc<Polisher>>,
+    ) -> Rig {
+        let calls = Arc::new(Calls::default());
+        let fake = Fake { calls, block_first_speculation, speculation_takes, empty_speculations: false };
+        rig_from(fake, polisher)
+    }
+
+    fn rig_from(fake: Fake, polisher: Option<Arc<Polisher>>) -> Rig {
         let (jobs_tx, jobs_rx) = crossbeam_channel::unbounded();
         let (done_tx, done_rx) = crossbeam_channel::unbounded();
         let spec = SpecControl::new().unwrap();
-        let calls = Arc::new(Calls::default());
-        let fake = Fake { calls: calls.clone(), block_first_speculation };
+        let calls = fake.calls.clone();
         let worker = Worker::new(fake, spec.clone(), TextOptions::default(), true).with_polisher(polisher);
         let worker = std::thread::spawn(move || worker.run(jobs_rx, done_tx));
         let dictation = Dictation::new(jobs_tx, spec, Some(Vad::new().unwrap()));
@@ -494,7 +713,9 @@ mod tests {
         let mut audio = jfk()[..16_000 * 7].to_vec(); // stay under the split threshold
         audio.extend(vec![0.0; 16_000]);
         feed(&mut rig.dictation, &audio);
-        let Stopped::Pending(session) = rig.dictation.stop().unwrap() else { panic!("speech expected") };
+        let Stopped::Pending(session) = rig.dictation.stop(Instant::now()).unwrap() else {
+            panic!("speech expected")
+        };
         let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(done.session, session);
         assert!(done.text.as_deref().unwrap().starts_with('w'));
@@ -502,6 +723,269 @@ mod tests {
         let (speculative, direct) = finish(rig);
         assert!(speculative >= 1);
         assert_eq!(direct, 0, "the final segment must reuse the speculative transcript");
+    }
+
+    /// JFK from `from` to `until` seconds into the clip: "And so, my fellow Americans" (0.33 s to
+    /// 2.12 s), "ask not" (3.29 s to 4.31 s), "what your country can do for you" (5.41 s to
+    /// 7.60 s), "ask what you can do for your country" (8.19 s to 10.4 s), silence in between.
+    fn jfk_between(from: f64, until: f64) -> Vec<f32> {
+        jfk()[(from * 16_000.0) as usize..(until * 16_000.0) as usize].to_vec()
+    }
+
+    fn jfk_until(secs: f64) -> Vec<f32> {
+        jfk_between(0.0, secs)
+    }
+
+    /// "...what your country can do for you", a pause of over a second (long enough to cut at),
+    /// "ask what you can do for your country", release.
+    fn jfk_with_a_cut_pause() -> Vec<f32> {
+        let mut audio = jfk_until(7.6 + 0.3);
+        audio.extend(vec![0.0; 16_000 * 8 / 10]);
+        audio.extend(jfk_between(8.19, 10.4));
+        audio
+    }
+
+    #[test]
+    fn release_soon_after_the_last_word_reuses_speculation() {
+        let mut rig = rig(false);
+        rig.dictation.start(16_000, Style::Plain);
+        feed(&mut rig.dictation, &jfk_between(5.0, 7.6 + 0.25)); // released 250 ms after "for you"
+        rig.dictation.stop(Instant::now()).unwrap();
+        let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(done.speculation, Speculation::Hit);
+        let (speculative, direct) = finish(rig);
+        assert!(speculative >= 1);
+        assert_eq!(direct, 0, "nothing may be transcribed after the release");
+    }
+
+    #[test]
+    fn a_speculation_reused_by_an_early_segment_is_not_interrupted() {
+        // Speculations take a while, so the one an early segment reuses is still running when
+        // the next pause comes.
+        let mut rig = rig_full(false, Duration::from_millis(300), None);
+        rig.dictation.start(16_000, Style::Plain);
+        let mut audio = jfk(); // 11 s: split off at the next long pause
+        audio.extend(vec![0.0; 16_000]);
+        audio.extend(jfk_between(0.0, 2.12 + 0.3)); // more speech, a pause, release
+        feed(&mut rig.dictation, &audio);
+        rig.dictation.stop(Instant::now()).unwrap();
+        rig.done.recv_timeout(Duration::from_secs(10)).unwrap();
+        let calls = rig.calls.clone();
+        finish(rig);
+        let direct = calls.direct_samples.lock().unwrap().clone();
+        assert!(direct.iter().all(|&n| n < 16_000 * 5), "the 11 s segment was transcribed again: {direct:?}");
+    }
+
+    #[test]
+    fn the_part_before_a_cut_pause_is_not_interrupted_by_a_later_pause() {
+        // Speculations take a while (a slow machine), so the one for the long pause is still
+        // running when the pause after more speech supersedes it.
+        let mut rig = rig_full(false, Duration::from_millis(300), None);
+        rig.dictation.start(16_000, Style::Plain);
+        let mut audio = jfk_until(2.12 + 0.3); // "And so, my fellow Americans", a long pause
+        audio.extend(vec![0.0; 16_000]);
+        audio.extend(jfk_between(3.29, 4.31 + 0.3)); // "ask not", a pause, release
+        feed(&mut rig.dictation, &audio);
+        rig.dictation.stop(Instant::now()).unwrap();
+        let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(done.speculation, Speculation::Hit);
+        let calls = rig.calls.clone();
+        finish(rig);
+        let direct = calls.direct_samples.lock().unwrap().clone();
+        let [samples] = direct[..] else { panic!("one transcription after the release: {direct:?}") };
+        let secs = samples as f64 / 16_000.0;
+        assert!(secs < 2.5, "only what came after the long pause, not {secs:.1}s");
+    }
+
+    #[test]
+    fn speech_after_a_pause_transcribes_only_the_rest() {
+        // Speculations take a while, so the one for the pause is still running at the release.
+        let mut rig = rig_full(false, Duration::from_millis(200), None);
+        rig.dictation.start(16_000, Style::Plain);
+        feed(&mut rig.dictation, &jfk_with_a_cut_pause());
+        rig.dictation.stop(Instant::now()).unwrap();
+        let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(done.speculation, Speculation::Hit, "the part before the pause is reused");
+        let text = done.text.unwrap();
+        assert_eq!(text.split_whitespace().count(), 2, "{text}");
+        let calls = rig.calls.clone();
+        finish(rig);
+        let direct = calls.direct_samples.lock().unwrap().clone();
+        let [samples] = direct[..] else { panic!("one transcription after the release: {direct:?}") };
+        let secs = samples as f64 / 16_000.0;
+        assert!(secs < 3.5, "only the last sentence (2.2 s + padding), not {secs:.1}s");
+    }
+
+    #[test]
+    fn a_cut_whose_speculation_came_to_nothing_is_transcribed_in_one_piece() {
+        let calls = Arc::new(Calls::default());
+        let fake = Fake {
+            calls,
+            block_first_speculation: false,
+            speculation_takes: Duration::ZERO,
+            empty_speculations: true,
+        };
+        let mut rig = rig_from(fake, None);
+        rig.dictation.start(16_000, Style::Plain);
+        feed(&mut rig.dictation, &jfk_with_a_cut_pause());
+        rig.dictation.stop(Instant::now()).unwrap();
+        let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(done.speculation, Speculation::None, "empty speculations are not kept");
+        let text = done.text.unwrap();
+        assert_eq!(text.split_whitespace().count(), 1, "one piece: {text}");
+        let calls = rig.calls.clone();
+        finish(rig);
+        let direct = calls.direct_samples.lock().unwrap().clone();
+        let [samples] = direct[..] else { panic!("one transcription after the release: {direct:?}") };
+        let secs = samples as f64 / 16_000.0;
+        assert!(secs > 9.5, "both parts of the cut, not {secs:.1}s");
+    }
+
+    /// Speaks, pauses briefly and releases while the (slow) speculation is still running, then
+    /// does `next` with the dictation; the first recording's text must reuse that speculation.
+    fn finish_reuses_speculation_despite(next: impl FnOnce(&mut Dictation)) {
+        let mut rig = rig_full(false, Duration::from_millis(300), None);
+        rig.dictation.start(16_000, Style::Plain);
+        feed(&mut rig.dictation, &jfk_until(2.12 + 0.3)); // "And so, my fellow Americans"
+        rig.dictation.stop(Instant::now()).unwrap();
+        next(&mut rig.dictation);
+        let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(done.speculation, Speculation::Hit);
+        rig.dictation.cancel();
+        finish(rig);
+    }
+
+    #[test]
+    fn the_next_recording_does_not_interrupt_what_finish_will_reuse() {
+        finish_reuses_speculation_despite(|d| {
+            d.start(16_000, Style::Plain);
+            feed(d, &jfk_between(3.29, 4.31 + 0.3)); // "ask not", a pause
+        });
+    }
+
+    #[test]
+    fn cancelling_the_next_recording_does_not_interrupt_what_finish_will_reuse() {
+        finish_reuses_speculation_despite(|d| {
+            d.start(16_000, Style::Plain);
+            d.cancel();
+        });
+    }
+
+    fn key(end: usize) -> SegmentKey {
+        SegmentKey { start: 0, end }
+    }
+
+    #[test]
+    fn a_cut_point_replaces_the_previous_one() {
+        let spec = SpecControl::new().unwrap();
+        let first = spec.supersede();
+        spec.keep_for_cut(1, key(1));
+        let other = spec.supersede();
+        spec.keep_for_cut(2, key(2)); // another session's
+        let second = spec.supersede();
+        spec.keep_for_cut(1, key(3));
+        assert!(!spec.will_be_ready(1, key(1)));
+        assert!(spec.will_be_ready(1, key(3)) && spec.will_be_ready(2, key(2)));
+        assert!(!spec.begin(first), "the ending can't be cut at the first pause any more");
+        assert!(spec.begin(other));
+        spec.end(None);
+        assert!(spec.begin(second));
+        spec.end(None);
+    }
+
+    #[test]
+    fn a_cut_point_the_ending_is_not_cut_at_is_released() {
+        let spec = SpecControl::new().unwrap();
+        let cut = spec.supersede();
+        spec.keep_for_cut(1, key(1));
+        let whole = spec.supersede();
+        spec.keep(1); // Finish reuses the speculation of the whole instead
+        spec.release_cut(1);
+        assert!(!spec.will_be_ready(1, key(1)));
+        assert!(!spec.begin(cut));
+        assert!(spec.begin(whole));
+    }
+
+    #[test]
+    fn a_kept_speculation_is_ready_as_soon_as_it_is_no_longer_kept() {
+        let spec = SpecControl::new().unwrap();
+        let cut = spec.supersede();
+        spec.keep_for_cut(1, key(1));
+        assert!(spec.begin(cut));
+        spec.end(Some((1, key(1), "text".into())));
+        assert!(spec.will_be_ready(1, key(1)) && spec.is_ready(1, key(1)));
+        assert!(spec.state.lock().unwrap().kept.is_empty());
+    }
+
+    #[test]
+    fn abandoning_a_session_releases_only_its_speculations() {
+        let spec = SpecControl::new().unwrap();
+        let stopped = spec.supersede();
+        spec.keep(1);
+        let cancelled = spec.supersede();
+        spec.keep_for_cut(2, key(1));
+        spec.abandon(2);
+        assert!(spec.begin(stopped), "the stopped session's Finish still reuses it");
+        spec.end(None);
+        assert!(!spec.begin(cancelled));
+    }
+
+    #[test]
+    fn a_speculation_is_kept_only_until_the_worker_is_done_with_it() {
+        let spec = SpecControl::new().unwrap();
+        let first = spec.supersede();
+        spec.keep(1);
+        assert!(spec.begin(first));
+        spec.end(None);
+        spec.keep(1); // too late: already done
+        assert!(spec.state.lock().unwrap().kept.is_empty());
+        spec.supersede(); // a generation that never gets a job (superseded at the release)
+        spec.keep(1);
+        let next = spec.supersede();
+        assert!(spec.begin(next));
+        assert!(spec.state.lock().unwrap().kept.is_empty(), "passed over by the worker");
+    }
+
+    /// How often the polish hotkey's rewrite started before speculation fired at short pauses:
+    /// once per pause of `long_pause_ms`, plus once at the release unless the text was unchanged.
+    fn rewrites_before(audio: &[f32]) -> usize {
+        let cfg = SegmenterConfig::default();
+        let mut segmenter = Segmenter::new(SegmenterConfig { pause_ms: cfg.long_pause_ms, ..cfg });
+        let mut vad = Vad::new().unwrap();
+        let mut pauses = Vec::new();
+        for chunk in audio.chunks(480) {
+            for event in segmenter.push(chunk, Some(&mut vad)).unwrap() {
+                if let dictum_engine::SegmentEvent::Pause(snapshot) = event {
+                    pauses.push(snapshot.key);
+                }
+            }
+        }
+        // Back then the final segment was always the whole rest of the recording.
+        let last = segmenter.finish(Some(&mut vad)).unwrap().whole.map(|s| s.key);
+        pauses.len() + usize::from(last.is_some() && pauses.last() != last.as_ref())
+    }
+
+    #[test]
+    fn polish_is_not_started_more_often_than_before() {
+        let mut long_pause = jfk_until(10.4);
+        long_pause.extend(vec![0.0; 16_000]);
+        for (name, audio) in [
+            ("release 250 ms after the last word", jfk_until(7.6 + 0.25)),
+            ("speech after a pause", jfk_until(10.4)),
+            ("long pause before the release", long_pause),
+        ] {
+            let shout = Arc::new(Shout::default());
+            let mut rig = rig_with(false, Some(Polisher::new(shout.clone(), Duration::from_secs(5))));
+            rig.dictation.start(16_000, Style::Polish);
+            feed(&mut rig.dictation, &audio);
+            rig.dictation.stop(Instant::now()).unwrap();
+            let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+            done.polish.unwrap().wait().unwrap();
+            finish(rig);
+            std::thread::sleep(Duration::from_millis(100)); // let earlier rewrites run
+            let (now, before) = (shout.0.load(Ordering::SeqCst), rewrites_before(&audio));
+            assert!(now >= 1 && now <= before, "{name}: {now} rewrites, {before} before");
+        }
     }
 
     /// Upper-cases the text and counts how often it was asked to.
@@ -523,14 +1007,14 @@ mod tests {
         let mut audio = jfk()[..16_000 * 7].to_vec();
         audio.extend(vec![0.0; 16_000]);
         feed(&mut rig.dictation, &audio);
-        rig.dictation.stop().unwrap();
+        rig.dictation.stop(Instant::now()).unwrap();
         let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
         let text = done.text.unwrap();
         assert_eq!(done.polish.unwrap().wait().unwrap(), text.trim().to_uppercase());
-        let (speculative, direct) = finish(rig);
+        let (_, direct) = finish(rig);
         assert_eq!(direct, 0);
-        // One rewrite per pause, none at the release: the last pause's rewrite is the result.
-        assert_eq!(shout.0.load(Ordering::SeqCst), speculative);
+        // One rewrite per long pause, none at the release: the last pause's rewrite is the result.
+        assert_eq!(shout.0.load(Ordering::SeqCst), rewrites_before(&audio));
     }
 
     #[test]
@@ -541,7 +1025,7 @@ mod tests {
         let mut audio = jfk()[..16_000 * 7].to_vec();
         audio.extend(vec![0.0; 16_000]);
         feed(&mut rig.dictation, &audio);
-        rig.dictation.stop().unwrap();
+        rig.dictation.stop(Instant::now()).unwrap();
         let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(done.text.is_some() && done.polish.is_none());
         finish(rig);
@@ -555,7 +1039,7 @@ mod tests {
         rig.dictation.start(16_000, Style::Plain);
         rig.dictation.set_style(Style::Polish);
         feed(&mut rig.dictation, &jfk()[..16_000 * 4]);
-        rig.dictation.stop().unwrap();
+        rig.dictation.stop(Instant::now()).unwrap();
         let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(done.polish.is_some());
         finish(rig);
@@ -565,8 +1049,8 @@ mod tests {
     fn speech_until_release_transcribes_tail() {
         let mut rig = rig(false);
         rig.dictation.start(16_000, Style::Plain);
-        feed(&mut rig.dictation, &jfk()[..16_000 * 4]); // released mid-sentence
-        assert!(matches!(rig.dictation.stop().unwrap(), Stopped::Pending(_)));
+        feed(&mut rig.dictation, &jfk_until(3.5)); // released in the middle of "ask"
+        assert!(matches!(rig.dictation.stop(Instant::now()).unwrap(), Stopped::Pending(_)));
         let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(done.text.is_some());
         assert_eq!(finish(rig).1, 1, "the tail is transcribed once");
@@ -577,7 +1061,7 @@ mod tests {
         let mut rig = rig(false);
         rig.dictation.start(48_000, Style::Plain);
         feed(&mut rig.dictation, &vec![0.0; 48_000 * 2]);
-        assert_eq!(rig.dictation.stop().unwrap(), Stopped::NoSpeech);
+        assert_eq!(rig.dictation.stop(Instant::now()).unwrap(), Stopped::NoSpeech);
         let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(done.text, None);
         assert_eq!(finish(rig), (0, 0));
@@ -588,12 +1072,11 @@ mod tests {
         let mut rig = rig(true);
         rig.dictation.start(16_000, Style::Plain);
         let speech = jfk();
-        let mut audio = speech[..16_000 * 3].to_vec();
-        audio.extend(vec![0.0; 16_000]); // pause → speculation starts and blocks
-        feed(&mut rig.dictation, &audio);
+        // A short pause after "Americans" → speculation starts and blocks.
+        feed(&mut rig.dictation, &jfk_until(2.4));
         std::thread::sleep(Duration::from_millis(50));
         feed(&mut rig.dictation, &speech[16_000 * 3..16_000 * 5]); // keeps talking, releases
-        rig.dictation.stop().unwrap();
+        rig.dictation.stop(Instant::now()).unwrap();
         // The blocked speculation must be interrupted so the final text still arrives.
         let done = rig.done.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(done.text.is_some());

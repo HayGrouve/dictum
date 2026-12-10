@@ -15,13 +15,15 @@ mod parakeet;
 mod resample;
 mod segment;
 mod session;
+mod speculation;
 pub mod text;
 mod vad;
 mod vocab;
 
 pub use parakeet::{Interrupt, Parakeet, Timings, Transcript};
 pub use resample::Resampler;
-pub use segment::{FinalSegment, SegmentEvent, SegmentKey, Segmenter, SegmenterConfig};
+pub use segment::{Ending, FinalSegment, SegmentEvent, SegmentKey, Segmenter, SegmenterConfig};
+pub use speculation::{Speculator, Step};
 pub use vad::Vad;
 
 /// Sample rate expected by every model in this crate.

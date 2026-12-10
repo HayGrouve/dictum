@@ -15,12 +15,12 @@ use dictum_engine::model::PARAKEET_TDT_V3_INT8;
 use dictum_engine::{Parakeet, Vad};
 
 use crate::audio::Mic;
-use crate::config::{Bindings, Config};
+use crate::config::{Bindings, Config, InsertMethod};
 use crate::hotkey::{Action, Hotkey, Style};
 use crate::indicator::Phase;
 use crate::paths::Paths;
 use crate::pipeline::{Dictation, Done, SessionId, SpecControl, Stopped, Worker};
-use crate::platform::{self, Ui};
+use crate::platform::{self, SnapshotTicket, Ui};
 use crate::polish::{Pending, Polisher};
 use crate::ui::{Cue, Status};
 
@@ -139,6 +139,7 @@ pub fn run() -> Result<()> {
         let board = board.clone();
         let ready = ready.clone();
         let spec = spec.clone();
+        let polisher = polisher.clone();
         let models_dir = config.model_dir.clone().unwrap_or(paths.models_dir.clone());
         spawn("worker", move || {
             // Retry with backoff: the first run may happen offline or on a flaky connection.
@@ -166,11 +167,14 @@ pub fn run() -> Result<()> {
         });
     }
 
+    let snapshot_owner = SnapshotOwner::default();
+
     // Output: insert finished dictations in order.
     {
         let config = config.clone();
         let board = board.clone();
         let ui = ui.clone();
+        let snapshot_owner = snapshot_owner.clone();
         spawn("output", move || {
             for done in done_rx {
                 let text = match (done.text, done.polish) {
@@ -184,9 +188,10 @@ pub fn run() -> Result<()> {
                     let started = Instant::now();
                     match platform::insert_text(&ui, &text, config.insert_method, config.restore_clipboard) {
                         Ok(()) => log::info!(
-                            "inserted {} chars (text ready {:.0?} after release, insert took {:.0?})",
+                            "inserted {} chars (text ready {:.0?} after release, {}, insert took {:.0?})",
                             text.chars().count(),
                             done.latency,
+                            done.speculation,
                             started.elapsed()
                         ),
                         Err(e) => {
@@ -196,6 +201,13 @@ pub fn run() -> Result<()> {
                     }
                 } else {
                     log::info!("nothing recognised");
+                    // Only this dictation's snapshot: a newer one may be recording already.
+                    let owner = *snapshot_owner.lock().unwrap();
+                    if let Some((session, ticket)) = owner
+                        && session == done.session
+                    {
+                        platform::discard_clipboard_snapshot(ticket);
+                    }
                 }
                 board.update(|s| s.pending = s.pending.saturating_sub(1));
             }
@@ -228,6 +240,10 @@ pub fn run() -> Result<()> {
                 mic,
                 dictation,
                 mode: Mode::Idle,
+                polisher,
+                warm_at: None,
+                snapshot: None,
+                snapshot_owner,
             }
             .run(cmd_rx);
         });
@@ -280,7 +296,8 @@ fn remove_update_leftovers() {
     });
 }
 
-fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+/// Starts a named thread (the app's own, and the platform code's helpers).
+pub(crate) fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new().name(name.into()).spawn(f).expect("failed to spawn thread");
 }
 
@@ -318,6 +335,9 @@ enum Mode {
 
 /// Taps shorter than this are treated as accidental.
 const MIN_HOLD: Duration = Duration::from_millis(250);
+/// A polished dictation pre-connects to the API once it has lasted this long: past the 300 ms in
+/// which the hotkey can still turn out to be part of another shortcut (Option+E and the like).
+const WARM_AFTER: Duration = Duration::from_millis(350);
 /// Hotkey physically up this long without a release event from the hook: stop anyway.
 const MISSED_RELEASE: Duration = Duration::from_millis(500);
 
@@ -337,7 +357,17 @@ struct Controller {
     mic: Mic,
     dictation: Dictation,
     mode: Mode,
+    /// Pre-connects once a polished dictation has outlived the other-shortcut window.
+    polisher: Option<Arc<Polisher>>,
+    warm_at: Option<Instant>,
+    /// The current recording's clipboard snapshot (pasting with `restore_clipboard`).
+    snapshot: Option<SnapshotTicket>,
+    snapshot_owner: SnapshotOwner,
 }
+
+/// The stopped dictation the clipboard snapshot was taken for, so the output thread can drop it
+/// if that dictation recognises nothing.
+type SnapshotOwner = Arc<Mutex<Option<(SessionId, SnapshotTicket)>>>;
 
 impl Controller {
     fn run(mut self, commands: Receiver<Command>) {
@@ -365,6 +395,14 @@ impl Controller {
             if !self.dictation.is_recording() {
                 continue;
             }
+            if let Some(at) = self.warm_at
+                && Instant::now() >= at
+            {
+                self.warm_at = None;
+                if let Some(polisher) = &self.polisher {
+                    polisher.warm();
+                }
+            }
             // Safety net: a missed key-up must not leave the mic on forever. Normal releases
             // arrive from the hook within milliseconds, long before this fires.
             if matches!(self.mode, Mode::Holding { .. }) && !platform::hotkey_held(self.hotkey()) {
@@ -373,7 +411,8 @@ impl Controller {
                     log::warn!("hotkey {} no longer held but no release seen; stopping", self.hotkey());
                     released_since = None;
                     self.ui.reset_hotkey();
-                    self.on_action(Action::Stop);
+                    // Released (at the latest) when first seen up: latency counts from there.
+                    self.stop(since);
                 }
             } else {
                 released_since = None;
@@ -400,6 +439,9 @@ impl Controller {
             Action::Start(style) if self.dictation.is_recording() => {
                 self.style = style;
                 self.dictation.set_style(style);
+                if style == Style::Polish {
+                    self.warm_at.get_or_insert_with(|| Instant::now() + WARM_AFTER);
+                }
                 log::debug!("switched to {style:?}");
             }
             Action::Start(style) => self.start(style),
@@ -410,7 +452,7 @@ impl Controller {
                     self.ui.cue(Cue::Lock);
                 }
             }
-            Action::Stop => self.stop(),
+            Action::Stop => self.stop(Instant::now()),
             Action::Cancel => {
                 if self.dictation.is_recording() {
                     self.discard();
@@ -439,8 +481,12 @@ impl Controller {
                 self.dictation.start(rate, style);
                 log::debug!("recording started with {} ({style:?})", self.hotkey());
                 self.mode = Mode::Holding { since: Instant::now() };
+                self.warm_at = (style == Style::Polish).then(|| Instant::now() + WARM_AFTER);
                 self.board.update(|s| s.recording = true);
                 self.ui.cue(Cue::Start);
+                let restores =
+                    self.config.insert_method == InsertMethod::Paste && self.config.restore_clipboard;
+                self.snapshot = restores.then(|| platform::snapshot_clipboard(&self.ui));
             }
             Err(e) => {
                 log::error!("cannot record: {e:#}");
@@ -451,7 +497,8 @@ impl Controller {
         }
     }
 
-    fn stop(&mut self) {
+    /// Ends the recording; the hotkey was released at `released`.
+    fn stop(&mut self, released: Instant) {
         if !self.dictation.is_recording() {
             return;
         }
@@ -469,7 +516,7 @@ impl Controller {
         let recorded = self.dictation.recorded();
         let kind = if self.style == Style::Polish { " for a polished prompt" } else { "" };
         self.mode = Mode::Idle;
-        let stopped = self.dictation.stop();
+        let stopped = self.dictation.stop(released);
         self.board.update(|s| {
             s.recording = false;
             s.hands_free = false;
@@ -480,15 +527,20 @@ impl Controller {
             }
         });
         match stopped {
-            Ok(Stopped::Pending(_)) => {
+            Ok(Stopped::Pending(session)) => {
+                if let Some(ticket) = self.snapshot.take() {
+                    *self.snapshot_owner.lock().unwrap() = Some((session, ticket));
+                }
                 self.ui.cue(Cue::Stop);
                 log::info!("recorded {:.1}s{kind}", recorded.as_secs_f64());
             }
             Ok(Stopped::NoSpeech) => {
+                self.discard_snapshot();
                 self.ui.cue(Cue::Cancel);
                 log::info!("recorded {:.1}s{kind} without speech", recorded.as_secs_f64());
             }
             Err(e) => {
+                self.discard_snapshot();
                 self.ui.cue(Cue::Error);
                 log::error!("failed to finish recording: {e:#}");
             }
@@ -501,10 +553,18 @@ impl Controller {
     fn discard(&mut self) {
         self.mic.stop();
         self.dictation.cancel();
+        self.discard_snapshot();
         self.mode = Mode::Idle;
         self.board.update(|s| {
             s.recording = false;
             s.hands_free = false;
         });
+    }
+
+    /// The current recording won't paste: drop its clipboard snapshot.
+    fn discard_snapshot(&mut self) {
+        if let Some(ticket) = self.snapshot.take() {
+            platform::discard_clipboard_snapshot(ticket);
+        }
     }
 }

@@ -13,10 +13,11 @@ crates/
 | `parakeet.rs` | Parakeet TDT inference: `nemo128.onnx` (log-mel features) → FastConformer encoder (int8) → greedy TDT decoding with the joint `decoder_joint` model. `Interrupt` cancels an in-flight run (ONNX Runtime `RunOptions::terminate` + a flag checked between decoder steps). |
 | `boost.rs` | Vocabulary boosting. The user's terms are matched against the model's SentencePiece tokens (case-insensitive, every segmentation); during greedy decoding, tokens that start or continue a term get a logit bonus (12; halved for terms under 5 letters). It is all-or-nothing per term: when a boosted token changes the output, the decoder checkpoints and rolls back (boosting off for that step) unless the term is completed, so a half-forced term never leaves fragments. With a 40-term dev vocabulary the reference transcripts are unchanged (`vocabulary_does_not_change_ordinary_speech`). |
 | `vad.rs` | Silero VAD v6 (bundled, 2 MB); 32 ms windows with carried state. |
-| `segment.rs` | Turns a recording into segments: hysteresis on VAD probabilities, trimming with padding, `Pause` snapshots and splits at pauses once a segment is ≥ 10 s. Snapshots and segments are identified by `SegmentKey` (exact sample range) so identical audio is never transcribed twice. |
+| `segment.rs` | Turns a recording into segments: hysteresis on VAD probabilities, trimming with padding, `Pause` snapshots after 96 ms of silence (~150–250 ms after the last word, given Silero's lag) once the segment's speech (from its first word) has grown by 25 % since the last reported pause (so transcribing each snapshot adds up to at most ~5× the segment), `LongPause` after 448 ms (always reported), `CutPause` after 1 s, and splits at pauses once a segment is ≥ 10 s. A segment is its speech plus fixed padding, identified by `SegmentKey` (that sample range), so its key does not depend on when the hotkey is released and the same speech is never transcribed twice; its audio can (padding past the recorded audio is zeros, where a later release would have recorded room noise). `finish` returns an `Ending`: the whole rest, plus the same speech cut at the last pause of ≥ 1 s followed by more speech (the part before keeps that pause's snapshot key; shorter pauses often fall inside a sentence, where the cut cost the model too much context), used only if the part after is at most half of it (otherwise the cut saves little and loses context for most of the speech). A blip after the last pause (the hotkey's click) is left out. |
+| `speculation.rs` | `Speculator`: from the segmenter's events, which speculative transcriptions to run, which to keep whatever comes next, and the final segments at the release. Shared by `pipeline.rs` and the latency test, which replays it on a virtual clock against a baseline config. |
 | `resample.rs` | Streaming Kaiser-windowed sinc resampler (polyphase table, exact integer positions) from the device rate to 16 kHz. |
 | `vocab.rs` | SentencePiece detokenisation. |
-| `text.rs` | Deterministic clean-up: filler removal, voice commands, vocabulary spelling (terms written as listed, split/joined words and one-letter misses in long terms corrected), personal dictionary. No LLM — microseconds, no network. |
+| `text.rs` | Deterministic clean-up: filler removal, voice commands, vocabulary spelling (terms written as listed, split/joined words and one-letter misses in long terms corrected), personal dictionary. `join_segments` drops the period the model puts at the end of a segment when the next one continues the sentence: a comma before "and"/"or" (what the model writes there in the uncut fixtures), nothing before "of", "to", "with", "which"… — unless the period belongs to an abbreviation, an initial or an ellipsis. It runs whatever the language, with these English word lists, so another language's word spelled the same (Polish "to", say) gets the same treatment. No LLM — microseconds, no network. |
 | `model.rs` | Pinned model manifest (sizes + SHA-256) and a resumable, verifying downloader. |
 
 Why Parakeet TDT on ONNX Runtime: best accuracy/speed trade-off for local dictation on CPUs
@@ -35,21 +36,53 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
 
 - **`hotkey.rs`** — platform-independent state machine: hold-to-talk, hands-free lock, cancel,
   "this was another shortcut" (another key within 300 ms → abort), resync after missed key-ups.
-- **`pipeline.rs`** — `Dictation` (controller side) and `Worker` (engine side). Speculation
-  protocol: every pause sends `Speculate{generation}`; any later job that makes it useless bumps
-  the generation (`SpecControl::supersede`), which skips it if queued or interrupts it if
-  running. `Segment`/`Finish` jobs reuse the session's speculative text when keys match.
+- **`pipeline.rs`** — `Dictation` (controller side) and `Worker` (engine side), applying the
+  engine's `Speculator` steps. Speculation protocol: every pause sends `Speculate{generation}`;
+  any later job that makes it useless bumps the generation (`SpecControl::supersede`), which
+  skips it if queued or interrupts it if running, unless something is sure to reuse it
+  (kept per session): an early segment with its key (`SpecControl::keep`); what a stopped
+  recording's `Finish` will reuse, so the next recording's pauses don't interrupt it (`keep`);
+  or the part before the latest pause of ≥ 1 s, which the ending can be cut at whatever is said
+  next (`keep_for_cut`, one per session with its key; the next such pause, an early segment, or
+  an ending not cut there releases it). Cancelling releases only that recording's; an entry
+  goes once the worker has run or passed its job, and the worker stores the transcript in the
+  same step, so the controller never sees a finished speculation as neither kept nor ready. `SpecControl` also holds the speculative
+  transcripts by key (one store for both sides) until the next early segment, after which none
+  can match; empty ones (the model sometimes returns nothing for cut-off audio) are not kept.
+  `Segment`/`Finish` jobs reuse them when keys match. At the release the controller takes the
+  `Ending`'s cut when the part before the pause is speculated (done, kept or under way), so
+  only the part after it is transcribed; if that speculation came to nothing, `Finish`
+  transcribes the two parts rejoined. `Finish` carries the release `Instant`: `Done.latency` is
+  release → text ready (after a missed key-up, from when the key was first seen up, at most one
+  ~100 ms poll after the real release), and the output log says whether a speculation was reused.
 - **`polish.rs`** — the optional second hotkey's rewrite: the Messages API called with `ureq`
   (Claude Haiku, thinking off), instructions for clean coding prompts, and checks that reject
   empty or runaway answers. `Polisher::start` runs a request on its own thread; the worker starts
-  one for each pause's full text (`polish_ahead`) and `Finish` reuses it when nothing more was
+  one for each long pause's full text (`polish_ahead` on `LongPause`, 448 ms of silence, so
+  earlier speculation doesn't mean more API calls) and `Finish` reuses it when nothing more was
   said. The output thread waits until `timeout_ms` after the release, then falls back to the
   plain text. `hotkey::Machine` tracks which hotkey started a dictation (`Style`); a longer
-  hotkey completed within 300 ms switches a fresh dictation to it.
+  hotkey completed within 300 ms switches a fresh dictation to it. Once a polished dictation
+  has lasted 350 ms (so it isn't another shortcut), `Polisher::warm` opens the connection with
+  a free `GET /v1/models`, at most every 10 s, so the first rewrite skips DNS, TCP and TLS.
 - **`audio.rs`** — cpal input stream opened once, then paused/resumed per dictation; follows
   default-device changes; mono mixdown in the callback.
 - **`app.rs`** — thread wiring, model download/load, status board → tray, safety nets (missed
-  key-up watchdog, max recording length, accidental taps < 250 ms).
+  key-up watchdog, max recording length, accidental taps < 250 ms). The controller asks the
+  platform for a clipboard snapshot when a dictation that pastes (with `restore_clipboard`)
+  starts, and drops it if the dictation is cancelled or recognises nothing; the snapshot's
+  ticket ties that to the dictation, so a later one keeps its own.
+- **`platform/paste.rs`** — what both platforms share around a paste that restores the
+  clipboard (platform independent, so it is built and tested everywhere). Saving the clipboard
+  can take 100s of ms (a 4K screenshot is two ~33 MB formats; Office and browsers render their
+  formats only when asked), so it happens in the background 350 ms into a dictation (past the
+  other-shortcut and accidental-tap windows) and the paste reuses it if the clipboard is
+  unchanged (Windows sequence number, macOS change count), else saves afresh. Restoring also
+  runs in the background, 30 ms after the target app read the text, so the indicator goes idle
+  as soon as the text is in. One `Gate` serialises snapshot, paste and restore: a snapshot never
+  reads our offered text (that would look like the paste being consumed) and the next paste
+  waits for the previous restore. `Tickets` decide whether a snapshot is still wanted: a new
+  dictation, a cancel or the paste revokes it, so no copy of the clipboard outlives its use.
 - **`settings.rs`** — the settings window minus the drawing: sections, fields and how each is
   edited (`Control`), labels, choices, reading the config into the window and back (`Form`),
   validation, enable rules, the controls help and saving. Platform differences (hotkey presets,
@@ -63,12 +96,17 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   installs and restarts.
 - **`platform/windows/`** — `WH_KEYBOARD_LL` hook (ignores our own injected input via a
   `dwExtraInfo` marker; injects an unassigned key so Win/Alt hotkeys don't open the Start menu),
-  `SendInput` paste/typing, clipboard save/restore of every HGLOBAL format plus
-  `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory=0`,
-  message-only window for cross-thread status updates and clipboard ownership, `tray-icon` menu,
-  `PlaySound` cues synthesised at runtime, HKCU `Run` autostart, single-instance mutex, and the
-  settings window: a modeless dialog built from an in-memory `DLGTEMPLATEEX` (dialog units, so it
-  scales with DPI; Common Controls v6 via the manifest in `build.rs`). Device listing runs off the
+  `SendInput` paste/typing, clipboard save/restore of every HGLOBAL format (8-bit text that
+  Windows synthesises from Unicode text is left to Windows) plus
+  `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory=0`. The text is
+  offered with delayed rendering, so `WM_RENDERFORMAT` says when the target app read it. The
+  background snapshot (`save_yielding`) closes the clipboard between formats: while it is open,
+  a copy in another app fails, so that window is kept to one format, and a copy landing in a gap
+  just makes the paste save afresh. Also a message-only window for cross-thread status updates
+  and clipboard ownership, `tray-icon` menu, `PlaySound` cues synthesised at runtime, HKCU `Run`
+  autostart, single-instance mutex, and the settings window: a modeless dialog built from an
+  in-memory `DLGTEMPLATEEX` (dialog units, so it scales with DPI; Common Controls v6 via the
+  manifest in `build.rs`). Device listing runs off the
   main thread. Saving writes only the changed fields with `toml_edit`, so comments survive, then
   restarts the app. Which fields it has and what they do come from `settings.rs`; the dialog only
   places them, through an exhaustive `match`, so a field it doesn't place fails to compile.
@@ -92,7 +130,9 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   - `clipboard.rs`: saves every `NSPasteboardItem` type, offers the text through an
     `NSPasteboardItemDataProvider` (so we know when the target app read it), marks it
     `org.nspasteboard.TransientType` / `AutoGeneratedType`, and restores unless the change count
-    moved. Runs on the main thread.
+    moved. Runs on the main thread, including the background snapshot (`snapshot`, kept there
+    as the pasteboard's objects aren't `Send`; reading doesn't lock other apps out, unlike on
+    Windows).
   - `mod.rs`: `NSApplication` (accessory: no Dock icon) with `tray-icon`, cross-thread calls
     through the main dispatch queue, `NSSound` cues, `flock` single instance, a hidden Edit menu
     so text fields get Cmd+C/V/X/A/Z, and a LaunchAgent (`autostart.rs`) for Start at login.

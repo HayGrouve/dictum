@@ -18,7 +18,9 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 
-const CF_UNICODETEXT: u32 = 13;
+pub const CF_TEXT: u32 = 1;
+pub const CF_OEMTEXT: u32 = 7;
+pub const CF_UNICODETEXT: u32 = 13;
 /// Formats whose handles are not HGLOBALs (GDI objects, metafiles, owner-drawn); Windows
 /// synthesises most of them from formats we do keep (e.g. CF_BITMAP from CF_DIB).
 const UNCOPYABLE: &[u32] = &[2, 3, 9, 14, 0x80, 0x82, 0x83, 0x8E];
@@ -26,6 +28,15 @@ const UNCOPYABLE: &[u32] = &[2, 3, 9, 14, 0x80, 0x82, 0x83, 0x8E];
 /// A copy of everything on the clipboard.
 pub struct Saved {
     formats: Vec<(u32, Vec<u8>)>,
+    /// The clipboard sequence number this copy is of.
+    sequence: u32,
+}
+
+impl Saved {
+    /// Whether the clipboard still holds what was saved.
+    pub fn is_current(&self) -> bool {
+        self.sequence == sequence()
+    }
 }
 
 struct Open;
@@ -59,27 +70,70 @@ pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-pub fn save(owner: HWND) -> Result<Saved> {
-    let _open = Open::new(owner)?;
+/// The formats worth saving (the clipboard must be open).
+fn copyable_formats() -> Vec<u32> {
     let mut formats = Vec::new();
     let mut format = 0;
+    let mut unicode = false;
     loop {
         format = unsafe { EnumClipboardFormats(format) };
         if format == 0 {
-            break;
+            return formats;
         }
-        if UNCOPYABLE.contains(&format) {
+        // Formats are listed in the order they were set, and synthesised ones after their
+        // source: 8-bit text after Unicode text is Windows' own conversion, which it makes
+        // again from the restored Unicode text. (CF_LOCALE is kept: it picks the code page.)
+        if UNCOPYABLE.contains(&format) || (unicode && matches!(format, CF_TEXT | CF_OEMTEXT)) {
             continue;
         }
-        let handle = unsafe { GetClipboardData(format) };
-        if handle.is_null() {
-            continue;
+        unicode |= format == CF_UNICODETEXT;
+        formats.push(format);
+    }
+}
+
+/// A copy of one format's data (the clipboard must be open). Asking for a delayed format makes
+/// its owner render it now.
+fn copy_format(format: u32) -> Option<Vec<u8>> {
+    let handle = unsafe { GetClipboardData(format) };
+    if handle.is_null() {
+        return None;
+    }
+    unsafe { read_global(handle) }
+}
+
+/// Copies every format in one go, holding the clipboard open throughout (for the paste itself,
+/// where the target app is waiting anyway).
+pub fn save(owner: HWND) -> Result<Saved> {
+    let _open = Open::new(owner)?;
+    let formats = copyable_formats().into_iter().filter_map(|f| Some((f, copy_format(f)?))).collect();
+    // Rendering delayed formats for us counts as a change, and happens while the clipboard is
+    // open; read the number before closing so a copy made right after can't take our place.
+    Ok(Saved { formats, sequence: sequence() })
+}
+
+/// Like [`save`], but closes the clipboard between formats, for saving in the background while
+/// the user may be copying in another app: a copy is locked out for at most one format (one
+/// ~33 MB image of a 4K screenshot, or one format Office renders on request) rather than the
+/// whole save. Returns `None` if the clipboard changed in one of the gaps.
+pub fn save_yielding(owner: HWND) -> Result<Option<Saved>> {
+    let (list, mut seen) = {
+        let _open = Open::new(owner)?;
+        (copyable_formats(), sequence())
+    };
+    let mut formats = Vec::with_capacity(list.len());
+    for format in list {
+        let _open = Open::new(owner)?;
+        // Our own reads only change the number while the clipboard is open (see `save`), so a
+        // different number now means someone else replaced the contents in the gap.
+        if sequence() != seen {
+            return Ok(None);
         }
-        if let Some(bytes) = unsafe { read_global(handle) } {
+        if let Some(bytes) = copy_format(format) {
             formats.push((format, bytes));
         }
+        seen = sequence();
     }
-    Ok(Saved { formats })
+    Ok(Some(Saved { formats, sequence: seen }))
 }
 
 fn utf16_bytes(text: &str) -> Vec<u8> {
@@ -264,15 +318,32 @@ unsafe fn read_global(handle: HANDLE) -> Option<Vec<u8>> {
     }
 }
 
+/// Replaces the clipboard with one format of raw data (tests only).
+#[cfg(test)]
+pub(super) fn set_raw(owner: HWND, format: u32, bytes: &[u8]) -> Result<()> {
+    let _open = Open::new(owner)?;
+    unsafe { EmptyClipboard() };
+    set(format, bytes)
+}
+
+/// Raw data of one format, if it is on the clipboard (tests only).
+#[cfg(test)]
+pub(super) fn read_format(owner: HWND, format: u32) -> Option<Vec<u8>> {
+    let _open = Open::new(owner).ok()?;
+    copy_format(format)
+}
+
+/// Replaces what a saved copy holds with `text`, keeping which clipboard state it is of (tests
+/// only: proves a paste restored this very copy).
+#[cfg(test)]
+pub(super) fn replace_saved_text(saved: &mut Saved, text: &str) {
+    saved.formats = vec![(CF_UNICODETEXT, utf16_bytes(text))];
+}
+
 /// Current clipboard text (tests only).
 #[cfg(test)]
 pub(super) fn read_text(owner: HWND) -> Option<String> {
-    let _open = Open::new(owner).ok()?;
-    let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
-    if handle.is_null() {
-        return None;
-    }
-    let bytes = unsafe { read_global(handle) }?;
+    let bytes = read_format(owner, CF_UNICODETEXT)?;
     let units: Vec<u16> = bytes
         .as_chunks::<2>()
         .0

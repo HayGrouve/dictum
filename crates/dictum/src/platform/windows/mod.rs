@@ -14,7 +14,7 @@ mod updates;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::Sender;
@@ -36,7 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub use input::wait_for_modifiers_released;
 pub use keys::hotkey_held;
 
-use crate::app::Command;
+use super::paste::{Gate, RESTORE_MARGIN, SNAPSHOT_DELAY, SnapshotTicket, Tickets};
+use crate::app::{Command, spawn};
 use crate::config::{Bindings, InsertMethod};
 use crate::hotkey::Machine;
 use crate::indicator::{Meter, Phase};
@@ -387,40 +388,116 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
     Ok(restart)
 }
 
+/// Serialises the background snapshot, pastes and the restores after them (see `paste.rs`).
+static PASTE: Gate = Gate::new();
+static SNAPSHOTS: Tickets = Tickets::new();
+static SNAPSHOT: Mutex<Option<clipboard::Saved>> = Mutex::new(None);
+
+/// A dictation that will paste and restore the clipboard has started: save the clipboard in the
+/// background while the user talks, so the paste doesn't have to.
+///
+/// Reading the clipboard means opening it, and while it is open other apps can't write to it: a
+/// Ctrl+C elsewhere fails (most apps retry for a moment, some give up silently). The paste has
+/// always done that; doing it while the user talks makes it more likely to meet a copy. So the
+/// snapshot waits out [`SNAPSHOT_DELAY`] and lets go of the clipboard between formats
+/// ([`clipboard::save_yielding`]), which bounds the lock-out to reading one format; a copy that
+/// lands in a gap just makes the paste save afresh.
+pub fn snapshot_clipboard(ui: &Ui) -> SnapshotTicket {
+    let owner = ui.hwnd;
+    let ticket = SNAPSHOTS.issue();
+    SNAPSHOT.lock().unwrap().take();
+    spawn("clipboard snapshot", move || {
+        std::thread::sleep(SNAPSHOT_DELAY);
+        if !SNAPSHOTS.is_valid(ticket) {
+            return;
+        }
+        let _pass = PASTE.enter();
+        if !SNAPSHOTS.is_valid(ticket) {
+            return;
+        }
+        let started = Instant::now();
+        match clipboard::save_yielding(owner as HWND) {
+            Ok(Some(saved)) => {
+                log::debug!("clipboard saved in the background in {:.0?}", started.elapsed());
+                let mut slot = SNAPSHOT.lock().unwrap();
+                if SNAPSHOTS.is_valid(ticket) {
+                    *slot = Some(saved);
+                }
+            }
+            Ok(None) => log::debug!("clipboard changed while saving it in the background"),
+            Err(e) => log::debug!("could not save the clipboard in the background: {e:#}"),
+        }
+    });
+    ticket
+}
+
+/// The dictation `ticket` was issued for won't paste: drop its clipboard snapshot. Does nothing
+/// if a newer dictation has taken one since.
+pub fn discard_clipboard_snapshot(ticket: SnapshotTicket) {
+    let mut slot = SNAPSHOT.lock().unwrap();
+    if SNAPSHOTS.revoke_if(ticket) {
+        slot.take();
+    }
+}
+
+/// Inserts `text` into the focused app. When pasting with `restore_clipboard`, this returns once
+/// the app has read the text; the previous clipboard is put back in the background right after.
 pub fn insert_text(ui: &Ui, text: &str, method: InsertMethod, restore_clipboard: bool) -> Result<()> {
     match method {
         InsertMethod::Type => input::type_text(text),
         InsertMethod::Paste => {
             let owner = ui.hwnd();
+            let pass = PASTE.enter();
             if !restore_clipboard {
                 clipboard::set_text(owner, text)?;
                 return input::paste();
             }
-            let saved = match clipboard::save(owner) {
-                Ok(saved) => saved,
-                Err(e) => {
-                    log::warn!("could not save the clipboard, it won't be restored: {e:#}");
-                    clipboard::set_text(owner, text)?;
-                    return input::paste();
-                }
+            let snapshot = {
+                let mut slot = SNAPSHOT.lock().unwrap();
+                SNAPSHOTS.revoke();
+                slot.take()
+            };
+            let saved = match snapshot {
+                Some(saved) if saved.is_current() => saved,
+                _ => match clipboard::save(owner) {
+                    Ok(saved) => saved,
+                    Err(e) => {
+                        log::warn!("could not save the clipboard, it won't be restored: {e:#}");
+                        clipboard::set_text(owner, text)?;
+                        return input::paste();
+                    }
+                },
             };
             clipboard::offer_text(owner, text)?;
             clipboard::arm();
-            input::paste()?;
+            if let Err(e) = input::paste() {
+                // Nothing was pasted: don't leave our text in place of the user's clipboard.
+                if let Err(e) = clipboard::restore(owner, &saved) {
+                    log::warn!("could not restore the clipboard: {e:#}");
+                }
+                return Err(e);
+            }
             // Restore as soon as the target app has read the text (or give up waiting). The app
             // is still inside its paste with the clipboard open when it asks for the data.
             let (consumed, sequence) = clipboard::wait_consumed(Duration::from_millis(1500));
-            if consumed {
-                std::thread::sleep(Duration::from_millis(30));
-            } else {
+            if !consumed {
                 log::warn!("the focused app did not read the pasted text");
             }
-            if clipboard::sequence() != sequence {
-                log::debug!("clipboard changed after paste; not restoring");
-            } else if let Err(e) = clipboard::restore(owner, &saved) {
-                // The text is already in place; only the old clipboard couldn't be put back.
-                log::warn!("could not restore the clipboard: {e:#}");
-            }
+            // The text is in place: restore off the caller's clock. The pass keeps the next paste
+            // (and snapshot) out until that is done.
+            let owner = owner as usize;
+            spawn("clipboard restore", move || {
+                let _pass = pass;
+                if consumed {
+                    std::thread::sleep(RESTORE_MARGIN);
+                }
+                if clipboard::sequence() != sequence {
+                    log::debug!("clipboard changed after paste; not restoring");
+                } else if let Err(e) = clipboard::restore(owner as HWND, &saved) {
+                    // The text is already in place; only the old clipboard couldn't be put back.
+                    log::warn!("could not restore the clipboard: {e:#}");
+                }
+            });
             Ok(())
         }
     }

@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use common::*;
@@ -139,17 +140,17 @@ fn dictate(engine: &mut Parakeet, vad: &mut Vad, audio: &[f32]) -> Dictation {
     let mut segmenter = Segmenter::new(SegmenterConfig::default());
     let mut parts = Vec::new();
     let (mut early_segments, mut pauses, mut reused) = (0, 0, 0);
-    let mut speculation: Option<(dictum_engine::SegmentKey, String)> = None;
+    let mut speculations: HashMap<dictum_engine::SegmentKey, String> = HashMap::new();
     let transcribe = |engine: &mut Parakeet,
                       segment: dictum_engine::FinalSegment,
-                      spec: &mut Option<(dictum_engine::SegmentKey, String)>,
+                      spec: &mut HashMap<dictum_engine::SegmentKey, String>,
                       reused: &mut usize| {
-        match spec.take() {
-            Some((key, text)) if key == segment.key => {
+        match spec.remove(&segment.key) {
+            Some(text) => {
                 *reused += 1;
                 text
             }
-            _ => engine.transcribe(&segment.audio).unwrap().text,
+            None => engine.transcribe(&segment.audio).unwrap().text,
         }
     };
     for chunk in audio.chunks(160) {
@@ -157,19 +158,22 @@ fn dictate(engine: &mut Parakeet, vad: &mut Vad, audio: &[f32]) -> Dictation {
             match event {
                 SegmentEvent::Segment(segment) => {
                     early_segments += 1;
-                    parts.push(transcribe(engine, segment, &mut speculation, &mut reused));
+                    parts.push(transcribe(engine, segment, &mut speculations, &mut reused));
+                    speculations.clear();
                 }
                 SegmentEvent::Pause(snapshot) => {
                     pauses += 1;
                     let text = engine.transcribe(&snapshot.audio).unwrap().text;
-                    speculation = Some((snapshot.key, text));
+                    speculations.insert(snapshot.key, text);
                 }
+                SegmentEvent::LongPause(_) | SegmentEvent::CutPause(_) => {}
             }
         }
     }
     let started = Instant::now();
-    if let Some(tail) = segmenter.finish(Some(vad)).unwrap() {
-        parts.push(transcribe(engine, tail, &mut speculation, &mut reused));
+    let ending = segmenter.finish(Some(vad)).unwrap();
+    for segment in ending.segments(|key| speculations.contains_key(&key), None) {
+        parts.push(transcribe(engine, segment, &mut speculations, &mut reused));
     }
     Dictation {
         text: text::join_segments(parts),
@@ -180,6 +184,12 @@ fn dictate(engine: &mut Parakeet, vad: &mut Vad, audio: &[f32]) -> Dictation {
     }
 }
 
+/// ".", "?" and "!" before the last word.
+fn count_sentence_ends(text: &str) -> usize {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.iter().take(words.len().saturating_sub(1)).filter(|w| w.ends_with(['.', '?', '!'])).count()
+}
+
 #[test]
 fn long_dictation_is_split_and_stays_accurate() {
     let Some(mut engine) = engine() else { return };
@@ -188,8 +198,12 @@ fn long_dictation_is_split_and_stays_accurate() {
     // ~150 s of continuous "dictation": every reference utterance separated by 0.8 s pauses.
     let mut audio = Vec::new();
     let mut reference = Vec::new();
+    // Sentence ends the model writes when each utterance is transcribed on its own.
+    let mut sentence_ends = 0;
     for (id, text) in &references() {
-        audio.extend(load_audio(&audio_path(id)));
+        let utterance = load_audio(&audio_path(id));
+        sentence_ends += count_sentence_ends(&engine.transcribe(&utterance).unwrap().text) + 1;
+        audio.extend(utterance);
         audio.extend(std::iter::repeat_n(0.0f32, 12_800));
         reference.extend(normalize(text));
     }
@@ -205,6 +219,12 @@ fn long_dictation_is_split_and_stays_accurate() {
         d.work_at_release,
         wer * 100.0
     );
+    // Joining segments must keep the periods at the ends of utterances (the splits fall there):
+    // all but two of them (15 of 16 on Linux, 14 of 16 on the Windows runner, whose int8
+    // arithmetic gives slightly different transcripts).
+    let kept = count_sentence_ends(&d.text) + 1;
+    eprintln!("sentence ends: {kept} (utterances on their own: {sentence_ends})");
+    assert!(kept + 2 >= sentence_ends, "joining lost sentence ends: {kept} of {sentence_ends}");
     assert!(d.early_segments >= 3, "expected the long dictation to be split");
     assert!(d.reused >= 1, "speculative transcripts should be reused for splits");
     assert!(wer < 0.06, "WER too high after segmentation: {:.2}%", wer * 100.0);
@@ -232,7 +252,7 @@ fn silence_and_noise_produce_no_text() {
     let silence = vec![0.0f32; 32_000];
     let mut segmenter = Segmenter::new(SegmenterConfig::default());
     segmenter.push(&silence, Some(&mut vad)).unwrap();
-    assert!(segmenter.finish(Some(&mut vad)).unwrap().is_none(), "silence must be dropped by the VAD");
+    assert!(segmenter.finish(Some(&mut vad)).unwrap().whole.is_none(), "silence must be dropped by the VAD");
     assert!(!segmenter.heard_speech());
 
     // Even if something slips past the VAD, the recogniser must not invent words from hiss.

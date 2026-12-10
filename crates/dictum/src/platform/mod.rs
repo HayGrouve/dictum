@@ -3,6 +3,11 @@
 //! Every platform module exposes the same free functions and `Ui` handle; `app.rs` only talks to
 //! this interface.
 
+mod paste;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub use self::paste::SnapshotTicket;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

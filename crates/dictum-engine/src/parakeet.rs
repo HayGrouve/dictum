@@ -105,10 +105,21 @@ impl Parakeet {
                 .with_context(|| format!("failed to read {}", vocab_path.display()))?,
         )?;
 
-        let preprocessor = session::build(Source::File(&dir.join("nemo128.onnx")), 1, Device::Cpu)?;
-        let encoder = session::build(Source::File(&pick("encoder-model")?), options.threads, options.device)?;
-        // The decoder runs once per emitted token / frame on tiny tensors: threading only adds overhead.
-        let decoder_joint = session::build(Source::File(&pick("decoder_joint-model")?), 1, Device::Cpu)?;
+        let (encoder_path, decoder_path) = (pick("encoder-model")?, pick("decoder_joint-model")?);
+        // The encoder takes seconds to load; the two small models load alongside it.
+        let (encoder, preprocessor, decoder_joint) = std::thread::scope(|scope| {
+            let preprocessor =
+                scope.spawn(|| session::build(Source::File(&dir.join("nemo128.onnx")), 1, Device::Cpu));
+            // The decoder runs once per emitted token / frame on tiny tensors: threading only
+            // adds overhead.
+            let decoder = scope.spawn(|| session::build(Source::File(&decoder_path), 1, Device::Cpu));
+            let encoder = session::build(Source::File(&encoder_path), options.threads, options.device);
+            let join = |handle: std::thread::ScopedJoinHandle<'_, Result<Session>>| {
+                handle.join().unwrap_or_else(|_| Err(anyhow::anyhow!("model loading panicked")))
+            };
+            (encoder, join(preprocessor), join(decoder))
+        });
+        let (encoder, preprocessor, decoder_joint) = (encoder?, preprocessor?, decoder_joint?);
 
         let input_shape = |name: &str| -> Result<(Vec<i64>, TensorElementType)> {
             let input = decoder_joint

@@ -35,7 +35,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 pub use input::wait_for_modifiers_released;
 pub use keys::hotkey_held;
 
-use crate::app::Command;
+use super::paste::{Gate, RESTORE_MARGIN, SNAPSHOT_DELAY, SnapshotTicket, Tickets};
+use crate::app::{Command, spawn};
 use crate::config::{Bindings, InsertMethod};
 use crate::hotkey::Machine;
 use crate::indicator::{Meter, Phase};
@@ -442,27 +443,76 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
     Ok(restart)
 }
 
+/// Serialises the background snapshot, pastes and the restores after them (see `paste.rs`).
+static PASTE: Gate = Gate::new();
+static SNAPSHOTS: Tickets = Tickets::new();
+
+/// A dictation that will paste and restore the clipboard has started: save the pasteboard in the
+/// background while the user talks, so the paste doesn't have to. The copy itself is made (and
+/// kept) on the main thread, like all pasteboard work. Unlike on Windows, reading the pasteboard
+/// doesn't lock other apps out of writing to it.
+pub fn snapshot_clipboard(_ui: &Ui) -> SnapshotTicket {
+    let ticket = SNAPSHOTS.issue();
+    main_async(clipboard::discard_snapshot);
+    spawn("clipboard snapshot", move || {
+        std::thread::sleep(SNAPSHOT_DELAY);
+        if !SNAPSHOTS.is_valid(ticket) {
+            return;
+        }
+        let _pass = PASTE.enter();
+        if SNAPSHOTS.is_valid(ticket) {
+            on_main(|| clipboard::snapshot(|| SNAPSHOTS.is_valid(ticket)));
+        }
+    });
+    ticket
+}
+
+/// The dictation `ticket` was issued for won't paste: drop its pasteboard snapshot. Does nothing
+/// if a newer dictation has taken one since.
+pub fn discard_clipboard_snapshot(ticket: SnapshotTicket) {
+    if SNAPSHOTS.revoke_if(ticket) {
+        main_async(clipboard::discard_snapshot);
+    }
+}
+
+/// Inserts `text` into the focused app. When pasting with `restore_clipboard`, this returns once
+/// the app has read the text; the previous pasteboard is put back in the background right after.
 pub fn insert_text(_ui: &Ui, text: &str, method: InsertMethod, restore_clipboard: bool) -> Result<()> {
     match method {
         InsertMethod::Type => input::type_text(text),
         InsertMethod::Paste => {
+            let pass = PASTE.enter();
             if !restore_clipboard {
                 on_main(|| clipboard::set_text(text))?;
                 return input::paste();
             }
+            SNAPSHOTS.revoke();
             on_main(|| clipboard::save_and_offer(text))?;
             clipboard::arm();
-            input::paste()?;
+            if let Err(e) = input::paste() {
+                // Nothing was pasted: don't leave our text in place of the user's clipboard.
+                if let Err(e) = on_main(clipboard::restore) {
+                    log::warn!("could not restore the clipboard: {e:#}");
+                }
+                return Err(e);
+            }
             // Restore as soon as the target app has read the text (or give up waiting).
-            if clipboard::wait_consumed(Duration::from_millis(1500)) {
-                std::thread::sleep(Duration::from_millis(30));
-            } else {
+            let consumed = clipboard::wait_consumed(Duration::from_millis(1500));
+            if !consumed {
                 log::warn!("the focused app did not read the pasted text");
             }
-            if let Err(e) = on_main(clipboard::restore) {
-                // The text is already in place; only the old clipboard couldn't be put back.
-                log::warn!("could not restore the clipboard: {e:#}");
-            }
+            // The text is in place: restore off the caller's clock. The pass keeps the next paste
+            // (and snapshot) out until that is done.
+            spawn("clipboard restore", move || {
+                let _pass = pass;
+                if consumed {
+                    std::thread::sleep(RESTORE_MARGIN);
+                }
+                if let Err(e) = on_main(clipboard::restore) {
+                    // The text is already in place; only the old clipboard couldn't be put back.
+                    log::warn!("could not restore the clipboard: {e:#}");
+                }
+            });
             Ok(())
         }
     }
