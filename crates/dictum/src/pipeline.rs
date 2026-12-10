@@ -133,22 +133,15 @@ pub struct SpecControl {
     interrupt: Interrupt,
 }
 
-/// What a kept speculation will be reused for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reuse {
-    /// An early segment with its key.
-    Segment,
-    /// The part before the latest long pause, which the ending can be cut at.
-    Cut,
-    /// A final segment of a stopped recording.
-    Finish,
-}
-
+/// A speculation, queued or running, that something is sure to reuse.
 #[derive(Debug, Clone, Copy)]
 struct Kept {
     session: SessionId,
     generation: u64,
-    reuse: Reuse,
+    /// The key of the part before a pause the ending can be cut at: replaced by the session's
+    /// next cut point, released when the ending isn't cut there. `None`: an early segment or
+    /// `Finish` reuses it.
+    cut: Option<SegmentKey>,
 }
 
 #[derive(Default)]
@@ -158,8 +151,7 @@ struct SpecState {
     taken: u64,
     /// Generation of the speculation being transcribed.
     running: Option<u64>,
-    /// Speculations, queued or running, that something is sure to reuse: never skipped or
-    /// interrupted. An entry goes once the worker is done with it.
+    /// Never skipped or interrupted. An entry goes once the worker is done with it.
     kept: Vec<Kept>,
     /// Speculative transcripts (never empty) since the session's last early segment.
     transcripts: HashMap<(SessionId, SegmentKey), String>,
@@ -168,6 +160,10 @@ struct SpecState {
 impl SpecState {
     fn is_kept(&self, generation: u64) -> bool {
         self.kept.iter().any(|k| k.generation == generation)
+    }
+
+    fn drop_cut(&mut self, session: SessionId) {
+        self.kept.retain(|k| k.session != session || k.cut.is_none());
     }
 }
 
@@ -199,26 +195,34 @@ impl SpecControl {
         self.supersede();
     }
 
-    /// Keeps the latest speculation, of `session`, whatever comes next: it will be reused for
-    /// `reuse`. A long pause's replaces the previous long pause's, which the ending can no longer
-    /// be cut at.
-    fn keep(&self, session: SessionId, reuse: Reuse) {
+    /// Keeps the latest speculation, of `session`, whatever comes next: an early segment or
+    /// `Finish` will reuse it.
+    fn keep(&self, session: SessionId) {
         let mut state = self.state.lock().unwrap();
-        if reuse == Reuse::Cut {
-            state.kept.retain(|k| k.session != session || k.reuse != Reuse::Cut);
-        }
-        let generation = state.generation;
-        // Unless the worker is already done with it.
-        if generation > state.taken || state.running == Some(generation) {
-            state.kept.push(Kept { session, generation, reuse });
-        }
+        Self::push(&mut state, session, None);
+    }
+
+    /// Keeps the latest speculation, of `session` and with `key`, as the part before the pause
+    /// the ending can be cut at, instead of the previous cut point's.
+    fn keep_for_cut(&self, session: SessionId, key: SegmentKey) {
+        let mut state = self.state.lock().unwrap();
+        state.drop_cut(session);
+        Self::push(&mut state, session, Some(key));
         self.interrupt_if_useless(&state);
     }
 
-    /// Stops keeping `session`'s speculation for `reuse`.
-    fn release(&self, session: SessionId, reuse: Reuse) {
+    fn push(state: &mut SpecState, session: SessionId, cut: Option<SegmentKey>) {
+        let generation = state.generation;
+        // Unless the worker is already done with it.
+        if generation > state.taken || state.running == Some(generation) {
+            state.kept.push(Kept { session, generation, cut });
+        }
+    }
+
+    /// The ending won't be cut at `session`'s cut point: stops keeping its speculation.
+    fn release_cut(&self, session: SessionId) {
         let mut state = self.state.lock().unwrap();
-        state.kept.retain(|k| k.session != session || k.reuse != reuse);
+        state.drop_cut(session);
         self.interrupt_if_useless(&state);
     }
 
@@ -236,10 +240,15 @@ impl SpecControl {
         true
     }
 
-    fn end(&self) {
+    /// Worker side: the running speculation is over, with this transcript if it produced one.
+    /// One step, so the controller never sees it neither kept nor ready.
+    fn end(&self, transcript: Option<(SessionId, SegmentKey, String)>) {
         let mut state = self.state.lock().unwrap();
         if let Some(generation) = state.running.take() {
             state.kept.retain(|k| k.generation != generation);
+        }
+        if let Some((session, key, text)) = transcript {
+            state.transcripts.insert((session, key), text);
         }
     }
 
@@ -247,8 +256,12 @@ impl SpecControl {
         self.state.lock().unwrap().transcripts.contains_key(&(session, key))
     }
 
-    fn store(&self, session: SessionId, key: SegmentKey, text: String) {
-        self.state.lock().unwrap().transcripts.insert((session, key), text);
+    /// Whether a speculative transcript of `key` is done, or kept for the cut and so sure to be
+    /// unless it comes to nothing.
+    fn will_be_ready(&self, session: SessionId, key: SegmentKey) -> bool {
+        let state = self.state.lock().unwrap();
+        state.transcripts.contains_key(&(session, key))
+            || state.kept.iter().any(|k| k.session == session && k.cut == Some(key))
     }
 
     fn transcript(&self, session: SessionId, key: SegmentKey) -> Option<String> {
@@ -350,15 +363,13 @@ impl Dictation {
                     let generation = self.spec.supersede();
                     send(&self.jobs, Job::Speculate { session, generation, segment });
                 }
-                Some(Step::Keep(key)) => {
-                    self.spec.keep(session, Reuse::Cut);
-                    send(&self.jobs, Job::PolishAhead { session, key });
-                }
+                Some(Step::Polish(key)) => send(&self.jobs, Job::PolishAhead { session, key }),
+                Some(Step::KeepForCut(key)) => self.spec.keep_for_cut(session, key),
                 Some(Step::Segment { segment, reuses }) => {
                     // The ending will start after this segment: no cut before it.
-                    self.spec.release(session, Reuse::Cut);
+                    self.spec.release_cut(session);
                     if reuses {
-                        self.spec.keep(session, Reuse::Segment);
+                        self.spec.keep(session);
                     } else {
                         self.spec.supersede();
                     }
@@ -379,12 +390,16 @@ impl Dictation {
         rec.segmenter.push(&rec.resampled, None)?;
         let ending = rec.segmenter.finish(self.vad.as_mut())?;
         let session = rec.session;
-        let (segments, useless) = rec.speculator.end(ending, |key| self.spec.is_ready(session, key));
+        let (segments, useless) = rec.speculator.end(ending, |key| self.spec.will_be_ready(session, key));
         if useless {
             self.spec.supersede();
         } else {
             // The next recording's pauses must not interrupt what `Finish` will reuse.
-            self.spec.keep(session, Reuse::Finish);
+            self.spec.keep(session);
+        }
+        if segments.len() < 2 {
+            // Not cut: the part before the pause is not needed.
+            self.spec.release_cut(session);
         }
         let heard = !segments.is_empty() || rec.segmenter.heard_speech();
         send(&self.jobs, Job::Finish { session: rec.session, segments, released });
@@ -459,15 +474,24 @@ impl<T: Transcriber> Worker<T> {
                     return None; // superseded while queued
                 }
                 let result = self.transcriber.transcribe(&segment.audio, Some(&self.spec.interrupt));
-                self.spec.end();
-                match result {
+                let text = match result {
                     // Nothing recognised in speech is the model failing on a truncated sentence
                     // now and then: the final text is better transcribed again.
-                    Ok(Some(text)) if text.trim().is_empty() => log::debug!("empty speculation dropped"),
-                    Ok(Some(text)) => self.spec.store(session, segment.key, text),
-                    Ok(None) => log::debug!("speculation superseded mid-run"),
-                    Err(e) => log::warn!("speculative transcription failed: {e:#}"),
-                }
+                    Ok(Some(text)) if text.trim().is_empty() => {
+                        log::debug!("empty speculation dropped");
+                        None
+                    }
+                    Ok(Some(text)) => Some(text),
+                    Ok(None) => {
+                        log::debug!("speculation superseded mid-run");
+                        None
+                    }
+                    Err(e) => {
+                        log::warn!("speculative transcription failed: {e:#}");
+                        None
+                    }
+                };
+                self.spec.end(text.map(|text| (session, segment.key, text)));
                 None
             }
             Job::PolishAhead { session, key } => {
@@ -712,6 +736,15 @@ mod tests {
         jfk_between(0.0, secs)
     }
 
+    /// "...what your country can do for you", a pause of over a second (long enough to cut at),
+    /// "ask what you can do for your country", release.
+    fn jfk_with_a_cut_pause() -> Vec<f32> {
+        let mut audio = jfk_until(7.6 + 0.3);
+        audio.extend(vec![0.0; 16_000 * 8 / 10]);
+        audio.extend(jfk_between(8.19, 10.4));
+        audio
+    }
+
     #[test]
     fn release_soon_after_the_last_word_reuses_speculation() {
         let mut rig = rig(false);
@@ -744,13 +777,14 @@ mod tests {
     }
 
     #[test]
-    fn the_part_before_a_long_pause_is_not_interrupted_by_a_later_breath() {
+    fn the_part_before_a_cut_pause_is_not_interrupted_by_a_later_pause() {
         // Speculations take a while (a slow machine), so the one for the long pause is still
-        // running when a breath after more speech brings the next pause.
+        // running when the pause after more speech supersedes it.
         let mut rig = rig_full(false, Duration::from_millis(300), None);
         rig.dictation.start(16_000, Style::Plain);
-        let mut audio = jfk_until(2.12 + 0.6); // "And so, my fellow Americans", a long pause
-        audio.extend(jfk_between(3.29, 4.45)); // "ask" (a breath) "not", release
+        let mut audio = jfk_until(2.12 + 0.3); // "And so, my fellow Americans", a long pause
+        audio.extend(vec![0.0; 16_000]);
+        audio.extend(jfk_between(3.29, 4.31 + 0.3)); // "ask not", a pause, release
         feed(&mut rig.dictation, &audio);
         rig.dictation.stop(Instant::now()).unwrap();
         let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -768,7 +802,7 @@ mod tests {
         // Speculations take a while, so the one for the pause is still running at the release.
         let mut rig = rig_full(false, Duration::from_millis(200), None);
         rig.dictation.start(16_000, Style::Plain);
-        feed(&mut rig.dictation, &jfk_until(10.4)); // pause, one more sentence, release
+        feed(&mut rig.dictation, &jfk_with_a_cut_pause());
         rig.dictation.stop(Instant::now()).unwrap();
         let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(done.speculation, Speculation::Hit, "the part before the pause is reused");
@@ -793,7 +827,7 @@ mod tests {
         };
         let mut rig = rig_from(fake, None);
         rig.dictation.start(16_000, Style::Plain);
-        feed(&mut rig.dictation, &jfk_until(10.4)); // pause, one more sentence, release
+        feed(&mut rig.dictation, &jfk_with_a_cut_pause());
         rig.dictation.stop(Instant::now()).unwrap();
         let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(done.speculation, Speculation::None, "empty speculations are not kept");
@@ -837,32 +871,62 @@ mod tests {
         });
     }
 
+    fn key(end: usize) -> SegmentKey {
+        SegmentKey { start: 0, end }
+    }
+
     #[test]
-    fn a_long_pause_releases_the_previous_long_pause() {
+    fn a_cut_point_replaces_the_previous_one() {
         let spec = SpecControl::new().unwrap();
         let first = spec.supersede();
-        spec.keep(1, Reuse::Cut);
+        spec.keep_for_cut(1, key(1));
         let other = spec.supersede();
-        spec.keep(2, Reuse::Cut); // another session's
+        spec.keep_for_cut(2, key(2)); // another session's
         let second = spec.supersede();
-        spec.keep(1, Reuse::Cut);
+        spec.keep_for_cut(1, key(3));
+        assert!(!spec.will_be_ready(1, key(1)));
+        assert!(spec.will_be_ready(1, key(3)) && spec.will_be_ready(2, key(2)));
         assert!(!spec.begin(first), "the ending can't be cut at the first pause any more");
         assert!(spec.begin(other));
-        spec.end();
+        spec.end(None);
         assert!(spec.begin(second));
-        spec.end();
+        spec.end(None);
+    }
+
+    #[test]
+    fn a_cut_point_the_ending_is_not_cut_at_is_released() {
+        let spec = SpecControl::new().unwrap();
+        let cut = spec.supersede();
+        spec.keep_for_cut(1, key(1));
+        let whole = spec.supersede();
+        spec.keep(1); // Finish reuses the speculation of the whole instead
+        spec.release_cut(1);
+        assert!(!spec.will_be_ready(1, key(1)));
+        assert!(!spec.begin(cut));
+        assert!(spec.begin(whole));
+    }
+
+    #[test]
+    fn a_kept_speculation_is_ready_as_soon_as_it_is_no_longer_kept() {
+        let spec = SpecControl::new().unwrap();
+        let cut = spec.supersede();
+        spec.keep_for_cut(1, key(1));
+        assert!(spec.begin(cut));
+        spec.end(Some((1, key(1), "text".into())));
+        assert!(spec.will_be_ready(1, key(1)) && spec.is_ready(1, key(1)));
+        assert!(spec.state.lock().unwrap().kept.is_empty());
     }
 
     #[test]
     fn abandoning_a_session_releases_only_its_speculations() {
         let spec = SpecControl::new().unwrap();
         let stopped = spec.supersede();
-        spec.keep(1, Reuse::Finish);
+        spec.keep(1);
         let cancelled = spec.supersede();
-        spec.keep(2, Reuse::Cut);
+        spec.keep_for_cut(2, key(1));
         spec.abandon(2);
         assert!(spec.begin(stopped), "the stopped session's Finish still reuses it");
-        spec.end();
+        spec.end(None);
         assert!(!spec.begin(cancelled));
     }
 
@@ -870,13 +934,13 @@ mod tests {
     fn a_speculation_is_kept_only_until_the_worker_is_done_with_it() {
         let spec = SpecControl::new().unwrap();
         let first = spec.supersede();
-        spec.keep(1, Reuse::Segment);
+        spec.keep(1);
         assert!(spec.begin(first));
-        spec.end();
-        spec.keep(1, Reuse::Finish); // too late: already done
+        spec.end(None);
+        spec.keep(1); // too late: already done
         assert!(spec.state.lock().unwrap().kept.is_empty());
         spec.supersede(); // a generation that never gets a job (superseded at the release)
-        spec.keep(1, Reuse::Finish);
+        spec.keep(1);
         let next = spec.supersede();
         assert!(spec.begin(next));
         assert!(spec.state.lock().unwrap().kept.is_empty(), "passed over by the worker");

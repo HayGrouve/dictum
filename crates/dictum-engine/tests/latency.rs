@@ -38,20 +38,21 @@ const INTERRUPT_SECS: f64 = 0.03;
 /// noise between runs of the same transcription.
 const LATENCY_MARGIN_SECS: f64 = 0.05;
 
-/// When the key is released soon after the last word, the median must be at least this much
-/// lower than the baseline's (it is 35–55% lower; slow runners slow both alike). Cutting the
-/// ending at a pause alone gets ~30%...
+/// When the key is released 250–400 ms after the last word, the median must be at least this
+/// much lower than the baseline's: a loose bound, since it measures ~30% lower at 250 ms and
+/// ~55% at 400 ms, and slow runners slow both configs alike. (At 150 ms the pause is mostly
+/// reported after the release, so there is little to gain.) And...
 const SPEEDUP: f64 = 0.15;
 
-/// ...so when it is released 250–400 ms after the last word, at least this many of the 13
-/// dictations must need no transcription after the release, the final text reusing the
-/// speculation started at the pause (7 now; none if speculation waits for a long pause).
+/// ...at least this many of the 13 dictations must need no transcription after the release, the
+/// final text reusing the speculation started at the pause (9 now; none if speculation waits for
+/// a long pause).
 const REUSED_AT_RELEASE: usize = 5;
 
-/// How many more word errors than the baseline a scenario may have: a cut at a pause loses the
-/// model's context across it (a word or two here), and int8 output differs a little between
-/// machines.
-const EXTRA_ERRORS: usize = 5;
+/// How many more word errors than the baseline a scenario may have (of 325 words; the int8
+/// model's output differs a little between machines). Cutting at 0.7 s pauses inside sentences
+/// cost 4–6 words on the Windows runner, which this rejects.
+const EXTRA_ERRORS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Config {
@@ -61,11 +62,11 @@ enum Config {
     Current,
 }
 
-/// Why a speculation must not be skipped or interrupted (`pipeline.rs`'s `Reuse`).
+/// Why a speculation must not be skipped or interrupted (`pipeline.rs`'s `Kept`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kept {
     No,
-    /// The part before the latest long pause.
+    /// The part before the latest pause the ending can be cut at.
     Cut,
     /// An early segment with its key.
     Segment,
@@ -83,31 +84,42 @@ struct Part {
     secs: f64,
 }
 
-/// Transcriptions shared by every dictation and both configs: the same speech costs the same in
-/// all, so the configs' difference is the controller's alone. A segment is transcribed the first
-/// time the replayed worker runs it. Like the app, this treats segments with the same key as the
-/// same speech when only their trailing padding differs (zeros past the audio recorded so far in
-/// a snapshot, room noise in the final segment); the rest of the audio must match.
+/// Transcriptions shared by every dictation and both configs. A segment is transcribed the first
+/// time the replayed worker runs it; its text belongs to exactly that audio. Its duration is
+/// shared by segments with the same key whose audio differs only in the trailing padding (zeros
+/// past the audio recorded so far in a snapshot, room noise in the final segment): the same
+/// speech costs the same in every dictation and config, so their difference in latency is the
+/// controller's alone.
 struct Transcripts<'a> {
     engine: &'a mut Parakeet,
-    done: HashMap<(SegmentKey, usize, u64), (String, f64)>,
+    texts: HashMap<(SegmentKey, usize, u64), String>,
+    secs: HashMap<(SegmentKey, usize, u64), f64>,
 }
 
 impl Transcripts<'_> {
+    fn new(engine: &mut Parakeet) -> Transcripts<'_> {
+        Transcripts { engine, texts: HashMap::new(), secs: HashMap::new() }
+    }
+
     fn part(&mut self, segment: &FinalSegment) -> Part {
+        let hash = |audio: &[f32]| audio.iter().fold(0u64, |h, x| h.rotate_left(7) ^ u64::from(x.to_bits()));
         let padding = (SegmenterConfig::default().pad_after_ms as usize + 32) * 16;
         let head = &segment.audio[..segment.audio.len().saturating_sub(padding)];
-        let hash = head.iter().fold(0u64, |h, x| h.rotate_left(7) ^ u64::from(x.to_bits()));
+        let speech = (segment.key, segment.audio.len(), hash(head));
+        let audio = (segment.key, segment.audio.len(), hash(&segment.audio));
         let engine = &mut *self.engine;
-        let (text, secs) = self
-            .done
-            .entry((segment.key, segment.audio.len(), hash))
+        let mut measured = None;
+        let text = self
+            .texts
+            .entry(audio)
             .or_insert_with(|| {
                 let started = Instant::now();
                 let text = engine.transcribe(&segment.audio).unwrap().text;
-                (text, started.elapsed().as_secs_f64())
+                measured = Some(started.elapsed().as_secs_f64());
+                text
             })
             .clone();
+        let secs = *self.secs.entry(speech).or_insert_with(|| measured.expect("transcribed"));
         Part { text, secs }
     }
 }
@@ -266,9 +278,9 @@ fn dictate(vad: &mut Vad, memo: &mut Transcripts, audio: &[f32], config: Config)
                     supersede(&mut jobs, now);
                     jobs.push((now, Job::Speculate { segment, superseded_at: None, kept: Kept::No }));
                 }
-                // The baseline let resumed speech interrupt the speculation at a long pause.
-                Some(Step::Keep(_)) if config == Config::Current => keep(&mut jobs, now, Kept::Cut),
-                Some(Step::Keep(_)) | None => {}
+                // The baseline never cuts.
+                Some(Step::KeepForCut(_)) if config == Config::Current => keep(&mut jobs, now, Kept::Cut),
+                Some(Step::KeepForCut(_) | Step::Polish(_)) | None => {}
                 Some(Step::Segment { segment, reuses }) => {
                     release(&mut jobs, now, Kept::Cut);
                     if reuses {
@@ -283,7 +295,13 @@ fn dictate(vad: &mut Vad, memo: &mut Transcripts, audio: &[f32], config: Config)
     }
     let released = fed as f64 / RATE;
     let done_by_release = replay(&jobs, released, memo).speculated;
-    let ready = |key: SegmentKey| done_by_release.iter().any(|&(k, at)| k == key && at <= released);
+    // `SpecControl::will_be_ready`: done, or kept for the cut.
+    let ready = |key: SegmentKey| {
+        done_by_release.iter().any(|&(k, at)| k == key && at <= released)
+            || jobs.iter().any(
+                |(_, j)| matches!(j, Job::Speculate { segment, kept: Kept::Cut, .. } if segment.key == key),
+            )
+    };
     let mut ending = segmenter.finish(Some(vad)).unwrap();
     if config == Config::Baseline {
         ending.cut = None;
@@ -291,6 +309,9 @@ fn dictate(vad: &mut Vad, memo: &mut Transcripts, audio: &[f32], config: Config)
     let (finals, useless) = speculator.end(ending, ready);
     if useless {
         supersede(&mut jobs, released);
+    }
+    if finals.len() < 2 {
+        release(&mut jobs, released, Kept::Cut);
     }
     let speculations = jobs.iter().filter(|(_, j)| matches!(j, Job::Speculate { .. })).count();
     jobs.push((released, Job::Finish(finals)));
@@ -481,14 +502,14 @@ fn text_is_ready_sooner_after_release_than_with_the_baseline() {
     let alone: Vec<String> =
         utterances.iter().map(|(speech, _)| engine.transcribe(speech).unwrap().text).collect();
     let started = Instant::now();
-    let mut memo = Transcripts { engine: &mut engine, done: HashMap::new() };
+    let mut memo = Transcripts::new(&mut engine);
     let mut scenarios = Vec::new();
 
     // Speak, then release the key a moment after the last word.
     for release_ms in [150, 250, 400, 1000] {
         let mut scenario = Scenario::new(format!("speak, release +{release_ms} ms"));
-        scenario.faster = release_ms < 1000;
         if (250..1000).contains(&release_ms) {
+            scenario.faster = true;
             scenario.reused_at_release = REUSED_AT_RELEASE;
         }
         for (i, (speech, reference)) in utterances.iter().enumerate() {
@@ -525,8 +546,8 @@ fn text_is_ready_sooner_after_release_than_with_the_baseline() {
     }
 
     // A pause in the middle of a sentence (at its quietest point), released soon after the end:
-    // what cutting at a pause costs in accuracy.
-    for (gap_ms, release_ms) in [(500, 100), (700, 100)] {
+    // what cutting at a pause costs in accuracy (only the 1 s pause is long enough to cut at).
+    for (gap_ms, release_ms) in [(500, 100), (700, 100), (1000, 100)] {
         let mut scenario = Scenario::new(format!("mid-sentence pause {gap_ms}, +{release_ms}"));
         for (i, ((speech, reference), alone)) in utterances.iter().zip(&alone).enumerate() {
             let frames: Vec<f32> = speech.chunks(800).map(|f| f.iter().map(|x| x * x).sum::<f32>()).collect();
@@ -551,7 +572,7 @@ fn text_is_ready_sooner_after_release_than_with_the_baseline() {
         total(|s| s.baseline.interrupted),
         total(|s| s.current.speculations),
         total(|s| s.current.interrupted),
-        memo.done.len(),
+        memo.texts.len(),
         started.elapsed().as_secs_f64(),
     );
     assert!(worse.is_empty(), "worse than the baseline: {worse:#?}");

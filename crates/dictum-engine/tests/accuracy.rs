@@ -166,7 +166,7 @@ fn dictate(engine: &mut Parakeet, vad: &mut Vad, audio: &[f32]) -> Dictation {
                     let text = engine.transcribe(&snapshot.audio).unwrap().text;
                     speculations.insert(snapshot.key, text);
                 }
-                SegmentEvent::LongPause(_) => {}
+                SegmentEvent::LongPause(_) | SegmentEvent::CutPause(_) => {}
             }
         }
     }

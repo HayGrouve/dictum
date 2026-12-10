@@ -44,7 +44,8 @@ pub fn join_segments<I: IntoIterator<Item = String>>(parts: I) -> String {
 }
 
 /// Lowercase words that continue a sentence rather than start one, and what replaces a period
-/// before them.
+/// before them. English words, checked whatever the language: a word spelled the same in
+/// another language (Polish "to") is treated the same.
 const CONTINUATIONS: &[(&str, &str)] = &[
     ("and", ","),
     ("or", ","),

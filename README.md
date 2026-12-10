@@ -124,7 +124,7 @@ and finds pauses; each pause (from ~150–250 ms after the last word) triggers a
 transcription whose result is reused if you release without saying more, and cancelled
 mid-inference if you keep talking (in a long stretch of speech, a short pause counts only once a
 quarter more has been said since the last one, so the extra work stays bounded). If you say more
-after a long pause (≥ 0.45 s), only that last part is left to transcribe at release. See
+after a pause of a second or more, only that last part is left to transcribe at release. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Privacy

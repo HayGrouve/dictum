@@ -13,11 +13,11 @@ crates/
 | `parakeet.rs` | Parakeet TDT inference: `nemo128.onnx` (log-mel features) → FastConformer encoder (int8) → greedy TDT decoding with the joint `decoder_joint` model. `Interrupt` cancels an in-flight run (ONNX Runtime `RunOptions::terminate` + a flag checked between decoder steps). |
 | `boost.rs` | Vocabulary boosting. The user's terms are matched against the model's SentencePiece tokens (case-insensitive, every segmentation); during greedy decoding, tokens that start or continue a term get a logit bonus (12; halved for terms under 5 letters). It is all-or-nothing per term: when a boosted token changes the output, the decoder checkpoints and rolls back (boosting off for that step) unless the term is completed, so a half-forced term never leaves fragments. With a 40-term dev vocabulary the reference transcripts are unchanged (`vocabulary_does_not_change_ordinary_speech`). |
 | `vad.rs` | Silero VAD v6 (bundled, 2 MB); 32 ms windows with carried state. |
-| `segment.rs` | Turns a recording into segments: hysteresis on VAD probabilities, trimming with padding, `Pause` snapshots after 96 ms of silence (~150–250 ms after the last word, given Silero's lag) once the segment's speech (from its first word) has grown by 25 % since the last reported pause (so transcribing each snapshot adds up to at most ~5× the segment), `LongPause` after 448 ms (always reported), and splits at pauses once a segment is ≥ 10 s. A segment is its speech plus fixed padding, identified by `SegmentKey` (that sample range), so its key does not depend on when the hotkey is released and the same speech is never transcribed twice; its audio can (padding past the recorded audio is zeros, where a later release would have recorded room noise). `finish` returns an `Ending`: the whole rest, plus the same speech cut at the last long pause followed by more speech (the part before keeps that pause's snapshot key). A blip after the last pause (the hotkey's click) is left out. |
+| `segment.rs` | Turns a recording into segments: hysteresis on VAD probabilities, trimming with padding, `Pause` snapshots after 96 ms of silence (~150–250 ms after the last word, given Silero's lag) once the segment's speech (from its first word) has grown by 25 % since the last reported pause (so transcribing each snapshot adds up to at most ~5× the segment), `LongPause` after 448 ms (always reported), `CutPause` after 1 s, and splits at pauses once a segment is ≥ 10 s. A segment is its speech plus fixed padding, identified by `SegmentKey` (that sample range), so its key does not depend on when the hotkey is released and the same speech is never transcribed twice; its audio can (padding past the recorded audio is zeros, where a later release would have recorded room noise). `finish` returns an `Ending`: the whole rest, plus the same speech cut at the last pause of ≥ 1 s followed by more speech (the part before keeps that pause's snapshot key; shorter pauses often fall inside a sentence, where the cut cost the model too much context). A blip after the last pause (the hotkey's click) is left out. |
 | `speculation.rs` | `Speculator`: from the segmenter's events, which speculative transcriptions to run, which to keep whatever comes next, and the final segments at the release. Shared by `pipeline.rs` and the latency test, which replays it on a virtual clock against a baseline config. |
 | `resample.rs` | Streaming Kaiser-windowed sinc resampler (polyphase table, exact integer positions) from the device rate to 16 kHz. |
 | `vocab.rs` | SentencePiece detokenisation. |
-| `text.rs` | Deterministic clean-up: filler removal, voice commands, vocabulary spelling (terms written as listed, split/joined words and one-letter misses in long terms corrected), personal dictionary. `join_segments` drops the period the model puts at the end of a segment when the next one continues the sentence: a comma before "and"/"or" (what the model writes there in the uncut fixtures), nothing before "of", "to", "with", "which"… — unless the period belongs to an abbreviation, an initial or an ellipsis. No LLM — microseconds, no network. |
+| `text.rs` | Deterministic clean-up: filler removal, voice commands, vocabulary spelling (terms written as listed, split/joined words and one-letter misses in long terms corrected), personal dictionary. `join_segments` drops the period the model puts at the end of a segment when the next one continues the sentence: a comma before "and"/"or" (what the model writes there in the uncut fixtures), nothing before "of", "to", "with", "which"… — unless the period belongs to an abbreviation, an initial or an ellipsis. It runs whatever the language, with these English word lists, so another language's word spelled the same (Polish "to", say) gets the same treatment. No LLM — microseconds, no network. |
 | `model.rs` | Pinned model manifest (sizes + SHA-256) and a resumable, verifying downloader. |
 
 Why Parakeet TDT on ONNX Runtime: best accuracy/speed trade-off for local dictation on CPUs
@@ -40,15 +40,17 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   engine's `Speculator` steps. Speculation protocol: every pause sends `Speculate{generation}`;
   any later job that makes it useless bumps the generation (`SpecControl::supersede`), which
   skips it if queued or interrupts it if running, unless something is sure to reuse it
-  (`SpecControl::keep`, per session and `Reuse`): an early segment with its key; the part before
-  the latest long pause, which the ending can be cut at whatever is said next (a new long pause
-  or an early segment releases it); or what a stopped recording's `Finish` will reuse, so the
-  next recording's pauses don't interrupt it. Cancelling releases only that recording's; an
-  entry goes once the worker has run or passed its job. `SpecControl` also holds the speculative
+  (kept per session): an early segment with its key (`SpecControl::keep`); what a stopped
+  recording's `Finish` will reuse, so the next recording's pauses don't interrupt it (`keep`);
+  or the part before the latest pause of ≥ 1 s, which the ending can be cut at whatever is said
+  next (`keep_for_cut`, one per session with its key; the next such pause, an early segment, or
+  an ending not cut there releases it). Cancelling releases only that recording's; an entry
+  goes once the worker has run or passed its job, and the worker stores the transcript in the
+  same step, so the controller never sees a finished speculation as neither kept nor ready. `SpecControl` also holds the speculative
   transcripts by key (one store for both sides) until the next early segment, after which none
   can match; empty ones (the model sometimes returns nothing for cut-off audio) are not kept.
   `Segment`/`Finish` jobs reuse them when keys match. At the release the controller takes the
-  `Ending`'s cut when the part before the long pause is speculated (done, kept or under way), so
+  `Ending`'s cut when the part before the pause is speculated (done, kept or under way), so
   only the part after it is transcribed; if that speculation came to nothing, `Finish`
   transcribes the two parts rejoined. `Finish` carries the release `Instant`: `Done.latency` is
   release → text ready (after a missed key-up, from when the key was first seen up, at most one
