@@ -40,8 +40,8 @@ const LATENCY_MARGIN_SECS: f64 = 0.05;
 
 /// When the key is released 250–400 ms after the last word, the median must be at least this
 /// much lower than the baseline's. The gain is a head start, the pause being reported ~150–250
-/// ms after the last word, so it is about the same in ms on any machine: 110 ms at 250 ms and
-/// 210–260 ms at 400 ms, here and on the Windows runner (which transcribes 2.5× slower). (At
+/// ms after the last word, so it is about the same in ms on any machine: 80–110 ms at 250 ms
+/// and 210–260 ms at 400 ms, here and on the Windows runner. (At
 /// 150 ms the pause mostly comes after the release, so there is little to gain.) And...
 const SPEEDUP_SECS: f64 = 0.05;
 
@@ -232,8 +232,8 @@ fn supersede(jobs: &mut [(f64, Job)], at: f64) {
     }
 }
 
-/// `SpecControl::keep`: the latest speculation is not skipped or interrupted. A long pause's
-/// replaces the previous long pause's.
+/// `SpecControl::keep`: the latest speculation is not skipped or interrupted. A cut pause's
+/// replaces the previous cut pause's.
 fn keep(jobs: &mut [(f64, Job)], at: f64, why: Kept) {
     if why == Kept::Cut {
         release(jobs, at, Kept::Cut);
@@ -245,8 +245,8 @@ fn keep(jobs: &mut [(f64, Job)], at: f64, why: Kept) {
     }
 }
 
-/// `SpecControl::release`: speculations kept for `why` are not any more; all but the latest are
-/// superseded.
+/// `SpecControl::release_cut`: speculations kept for `why` are not any more; all but the latest
+/// are superseded.
 fn release(jobs: &mut [(f64, Job)], at: f64, why: Kept) {
     let latest = jobs.iter().rposition(|(_, j)| matches!(j, Job::Speculate { .. }));
     for (i, (_, job)) in jobs.iter_mut().enumerate() {

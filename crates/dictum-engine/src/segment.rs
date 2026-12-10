@@ -118,8 +118,9 @@ pub struct Ending {
     /// All of it as one segment; `None` if it holds no speech.
     pub whole: Option<FinalSegment>,
     /// The same speech cut at the latest pause of at least `cut_pause_ms` that was followed by
-    /// more speech (used only if the part after is at most half of the whole). The part before has the key of that pause's snapshot, so its speculative
-    /// transcript can be reused and only the part after needs transcribing. The model loses the
+    /// more speech (used only if the part after is at most half of the whole). The part before
+    /// has the key of that pause's snapshot, so its speculative transcript can be reused and only
+    /// the part after needs transcribing. The model loses the
     /// context across the cut, as with any split.
     pub cut: Option<(FinalSegment, FinalSegment)>,
 }

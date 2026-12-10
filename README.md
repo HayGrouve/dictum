@@ -110,7 +110,7 @@ clock with real transcription times):
 | Accuracy (LibriSpeech dev-clean sample + JFK) | **2.5 % WER** |
 | Speed (4 vCPU slice of a Ryzen 5 5600G, WSL) | **~19× faster than real time** on CPU (11 s of speech → 0.57 s) |
 | Speed (GitHub's Windows runner, only 2 vCPUs) | ~6× faster than real time (11 s → 1.9 s) |
-| Text ready after you release the key (median of 13 dictations) | **≈ 0 ms** if you let go ≥ 1 s after the last word; **≈ 0.15–0.3 s** if you let go 250–400 ms after it (≈ 0.35 s without early speculation; letting go sooner gains little); slowest ~0.6 s; slower machines take longer |
+| Text ready after you release the key (median of 13 dictations) | **≈ 0 ms** if you let go ≥ 1 s after the last word; **≈ 0.15–0.3 s** if you let go 250–400 ms after it (≈ 0.3–0.4 s without early speculation; letting go sooner gains little); slowest ~0.6–0.9 s; slower machines take longer |
 | 150 s continuous dictation | split at pauses and transcribed while you talk; ≈ 0 ms left at release, 2.5 % WER |
 
 Inference speed scales with physical cores (ONNX Runtime uses one thread per core by default;
