@@ -39,10 +39,11 @@ const INTERRUPT_SECS: f64 = 0.03;
 const LATENCY_MARGIN_SECS: f64 = 0.05;
 
 /// When the key is released 250–400 ms after the last word, the median must be at least this
-/// much lower than the baseline's: a loose bound, since it measures ~30% lower at 250 ms and
-/// ~55% at 400 ms, and slow runners slow both configs alike. (At 150 ms the pause is mostly
-/// reported after the release, so there is little to gain.) And...
-const SPEEDUP: f64 = 0.15;
+/// much lower than the baseline's. The gain is a head start, the pause being reported ~150–250
+/// ms after the last word, so it is about the same in ms on any machine: 110 ms at 250 ms and
+/// 210–260 ms at 400 ms, here and on the Windows runner (which transcribes 2.5× slower). (At
+/// 150 ms the pause mostly comes after the release, so there is little to gain.) And...
+const SPEEDUP_SECS: f64 = 0.05;
 
 /// ...at least this many of the 13 dictations must need no transcription after the release, the
 /// final text reusing the speculation started at the pause (9 now; none if speculation waits for
@@ -217,6 +218,9 @@ struct Outcome {
     transcribed_secs: f64,
     speculations: usize,
     interrupted: usize,
+    /// The final segments (seconds into the recording), and how many were transcribed after
+    /// the release.
+    finals: String,
 }
 
 /// `SpecControl::supersede`: every speculation not kept is skipped or interrupted.
@@ -314,6 +318,10 @@ fn dictate(vad: &mut Vad, memo: &mut Transcripts, audio: &[f32], config: Config)
         release(&mut jobs, released, Kept::Cut);
     }
     let speculations = jobs.iter().filter(|(_, j)| matches!(j, Job::Speculate { .. })).count();
+    let keys: Vec<String> = finals
+        .iter()
+        .map(|s| format!("{:.2}-{:.2}", s.key.start as f64 / RATE, s.key.end as f64 / RATE))
+        .collect();
     jobs.push((released, Job::Finish(finals)));
     let r = replay(&jobs, f64::INFINITY, memo);
     Outcome {
@@ -323,6 +331,7 @@ fn dictate(vad: &mut Vad, memo: &mut Transcripts, audio: &[f32], config: Config)
         transcribed_secs: r.transcribed_secs,
         speculations,
         interrupted: r.interrupted,
+        finals: format!("{}, {} transcribed after the release", keys.join(" + "), r.transcribed),
     }
 }
 
@@ -379,6 +388,8 @@ struct Stats {
     /// Sentence ends (".", "?", "!" before the last word) beyond / short of the reference's.
     stray_ends: usize,
     lost_ends: usize,
+    /// Each dictation's text and final segments, to show what differs when a scenario fails.
+    dictations: Vec<(String, String)>,
 }
 
 impl Stats {
@@ -391,6 +402,7 @@ impl Stats {
         self.interrupted += o.interrupted;
         self.errors += word_errors(reference, &normalize(&o.text));
         self.words += reference.len();
+        self.dictations.push((o.text.clone(), o.finals.clone()));
         // Punctuation compared with `expected`, the utterances transcribed on their own.
         if let Some(expected) = expected {
             let (got, want) = (sentence_ends(&o.text), sentence_ends(expected));
@@ -472,7 +484,7 @@ impl Scenario {
         self.current.print(&self.label, Config::Current);
         let (base, current) = (self.baseline.median(), self.current.median());
         let mut worse = Vec::new();
-        if current > base + LATENCY_MARGIN_SECS || (self.faster && current > base * (1.0 - SPEEDUP)) {
+        if current > base + LATENCY_MARGIN_SECS || (self.faster && current > base - SPEEDUP_SECS) {
             worse.push(format!("median {:.0} ms vs. {:.0} ms", current * 1000.0, base * 1000.0));
         }
         if self.current.nothing_left < self.reused_at_release {
@@ -480,6 +492,14 @@ impl Scenario {
         }
         if self.current.errors > self.baseline.errors + EXTRA_ERRORS {
             worse.push(format!("{} word errors vs. {}", self.current.errors, self.baseline.errors));
+            for (base, current) in self.baseline.dictations.iter().zip(&self.current.dictations) {
+                if base.0 != current.0 {
+                    eprintln!(
+                        "  baseline ({}): {}\n  current  ({}): {}",
+                        base.1, base.0, current.1, current.0
+                    );
+                }
+            }
         }
         (!worse.is_empty()).then(|| format!("{}: {}", self.label, worse.join(", ")))
     }

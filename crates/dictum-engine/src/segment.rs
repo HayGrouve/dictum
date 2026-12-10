@@ -118,7 +118,7 @@ pub struct Ending {
     /// All of it as one segment; `None` if it holds no speech.
     pub whole: Option<FinalSegment>,
     /// The same speech cut at the latest pause of at least `cut_pause_ms` that was followed by
-    /// more speech. The part before has the key of that pause's snapshot, so its speculative
+    /// more speech (used only if the part after is at most half of the whole). The part before has the key of that pause's snapshot, so its speculative
     /// transcript can be reused and only the part after needs transcribing. The model loses the
     /// context across the cut, as with any split.
     pub cut: Option<(FinalSegment, FinalSegment)>,
@@ -138,9 +138,10 @@ impl Ending {
         }
         if let Some((before, after)) = self.cut
             && (ready(before.key) || pending == Some(before.key))
-            // A speculation of the whole that is under way is likely to finish before the part
-            // after the pause would, unless that part is short.
-            && (pending != Some(whole.key) || after.audio.len() * 2 <= whole.audio.len())
+            // Only if that saves at least half the work: the model loses the context across the
+            // cut, and a speculation of the whole that is under way is likely to finish before a
+            // long part after the pause would.
+            && after.audio.len() * 2 <= whole.audio.len()
         {
             return vec![before, after];
         }
@@ -707,26 +708,29 @@ mod tests {
     fn ending_cuts_only_when_that_saves_work() {
         let cfg = SegmenterConfig::default();
         let pause = to_windows(cfg.cut_pause_ms) + 2;
-        let ending = || {
+        let ending = |after_windows| {
             let mut seg = Segmenter::new(cfg.clone());
             let mut events = Vec::new();
-            for (i, p) in pattern(&[(40, pause), (60, 2)]).into_iter().enumerate() {
+            for (i, p) in pattern(&[(60, pause), (after_windows, 2)]).into_iter().enumerate() {
                 seg.audio.extend(std::iter::repeat_n((i + 1) as f32, VAD_WINDOW));
                 seg.step(p, &mut events);
             }
             seg.take_ending()
         };
-        let probe = ending();
+        let probe = ending(30);
         let whole = probe.whole.as_ref().unwrap().key;
         let (before, after) = probe.cut.as_ref().map(|(b, a)| (b.key, a.key)).unwrap();
-        let chosen = |ready: &dyn Fn(SegmentKey) -> bool, pending| keys(&ending().segments(ready, pending));
+        let chosen = |ready: &dyn Fn(SegmentKey) -> bool, pending| keys(&ending(30).segments(ready, pending));
         assert_eq!(chosen(&|_| false, None), vec![whole], "nothing to reuse: keep the context");
         assert_eq!(chosen(&|k| k == before, None), vec![before, after], "the part before is done");
         assert_eq!(chosen(&|_| false, Some(before)), vec![before, after], "the part before is under way");
+        assert_eq!(chosen(&|k| k == before, Some(whole)), vec![before, after], "the part after is short");
         assert_eq!(chosen(&|k| k == whole || k == before, None), vec![whole], "all of it is done");
-        // The part after is long (half of the speech), so a speculation of the whole that is under
-        // way wins.
-        assert_eq!(chosen(&|k| k == before, Some(whole)), vec![whole]);
+        // The part after is longer than the part before: not worth the lost context.
+        let long = ending(80);
+        let whole = long.whole.as_ref().unwrap().key;
+        let before = long.cut.as_ref().unwrap().0.key;
+        assert_eq!(keys(&ending(80).segments(|k| k == before, None)), vec![whole]);
     }
 
     #[test]
