@@ -11,9 +11,11 @@
 //! - If they say more after a long enough pause and then stop, the [`Ending`] can be cut at that
 //!   pause, so only what was said after it needs transcribing.
 //!
-//! Every segment is its speech plus fixed padding; padding past the end of the recorded audio is
-//! silence, so a segment does not depend on how soon after the last word the recording stops.
-//! A recording with no speech yields nothing.
+//! Every segment is its speech plus fixed padding, identified by that sample range
+//! ([`SegmentKey`]), so its key does not depend on how soon after the last word the recording
+//! stops. Its audio can: padding past the end of the recorded audio is zeros where a later stop
+//! would have recorded room noise. A transcript is reused by key, treating the two as the same
+//! speech. A recording with no speech yields nothing.
 
 use std::ops::Range;
 
@@ -34,7 +36,7 @@ pub struct SegmenterConfig {
     /// probability stays up for 50–140 ms after the last word, so this fires about 150–250 ms
     /// after it, before most people let go of the hotkey.
     pub pause_ms: u32,
-    /// ...once the speech in the current segment has grown by at least this many percent since
+    /// ...once the speech in the current segment (from its first word) has grown by at least this many percent since
     /// the last pause reported in it. Every pause means transcribing the whole segment again;
     /// this keeps the total a small multiple of the segment's length (5× at 25%) however often
     /// the speaker pauses. Long pauses are always reported.
@@ -346,9 +348,12 @@ impl Segmenter {
 
     /// Whether the speech has grown by `pause_growth_pct` since the last pause reported.
     fn grown_since_last_pause(&self) -> bool {
-        let speech_end = self.probs.len() - self.silence_run;
-        let growth = 100 + self.cfg.pause_growth_pct as usize;
-        self.pauses.last().is_none_or(|last| speech_end * 100 >= last.speech_end * growth)
+        let Some(last) = self.pauses.last() else { return true };
+        // Counted from the first speech window (a pause has been reported, so there is one).
+        let first = self.probs.iter().position(|&p| p >= self.cfg.threshold).unwrap_or(0);
+        let now = self.probs.len() - self.silence_run - first;
+        let then = last.speech_end - first;
+        now * 100 >= then * (100 + self.cfg.pause_growth_pct as usize)
     }
 
     /// Windows that hold the trailing padding.
@@ -593,6 +598,12 @@ mod tests {
         let r = run(cfg.clone(), &pattern(&[(40, 6), (2, long + 2)]));
         assert_eq!(r.pause_at, vec![40 + pause - 1, 48 + long - 1]);
         assert_eq!(r.long_pauses, vec![r.pauses[1]], "the long pause is reported as both");
+        // Growth counts from the first word, not from the start of the recording: after 40
+        // windows of silence, speech ending at 80 then 94 has grown by 35%, not 17.5%.
+        let mut probs = vec![0.0; 40];
+        probs.extend(pattern(&[(40, 6), (8, 6)]));
+        let r = run(cfg.clone(), &probs);
+        assert_eq!(r.pause_at, vec![80 + pause - 1, 94 + pause - 1]);
     }
 
     #[test]
@@ -620,6 +631,26 @@ mod tests {
         assert!(after.key.start < (40 + pause) * VAD_WINDOW);
         assert_eq!(window_of(after.audio[0]), 40 + pause - to_windows(cfg.pad_before_ms));
         assert_eq!(window_of(r.finals[0].audio[0]), 0, "the whole ending starts at the beginning");
+    }
+
+    #[test]
+    fn a_rejoined_cut_is_the_whole_ending_minus_the_silence_padding_skips() {
+        let cfg = SegmenterConfig::default();
+        // A pause shorter than both paddings: the parts overlap, and rejoined they are the whole.
+        let pause = to_windows(cfg.long_pause_ms) + 2;
+        let r = run(cfg.clone(), &pattern(&[(40, pause), (20, 2)]));
+        let (before, after) = r.cut.unwrap();
+        let rejoined = FinalSegment::rejoin(&before, &after);
+        assert_eq!(rejoined.key, r.finals[0].key);
+        assert_eq!(rejoined.audio, r.finals[0].audio);
+        // A longer one: the silence between the paddings is left out.
+        let pause = to_windows(cfg.pad_before_ms + cfg.pad_after_ms) + 10;
+        let r = run(cfg.clone(), &pattern(&[(40, pause), (20, 2)]));
+        let (before, after) = r.cut.unwrap();
+        let rejoined = FinalSegment::rejoin(&before, &after);
+        assert_eq!(rejoined.key, SegmentKey { start: before.key.start, end: after.key.end });
+        assert_eq!(rejoined.audio, [&before.audio[..], &after.audio[..]].concat());
+        assert!(rejoined.audio.len() < r.finals[0].audio.len());
     }
 
     #[test]

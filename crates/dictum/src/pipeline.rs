@@ -133,16 +133,42 @@ pub struct SpecControl {
     interrupt: Interrupt,
 }
 
+/// What a kept speculation will be reused for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    /// An early segment with its key.
+    Segment,
+    /// The part before the latest long pause, which the ending can be cut at.
+    Cut,
+    /// A final segment of a stopped recording.
+    Finish,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    session: SessionId,
+    generation: u64,
+    reuse: Reuse,
+}
+
 #[derive(Default)]
 struct SpecState {
     generation: u64,
+    /// The latest generation the worker has taken up (run or skipped): jobs arrive in order.
+    taken: u64,
     /// Generation of the speculation being transcribed.
     running: Option<u64>,
-    /// Speculations that will be reused whatever comes next (by an early segment, or as the
-    /// part before a long pause): never skipped or interrupted.
-    kept: Vec<u64>,
+    /// Speculations, queued or running, that something is sure to reuse: never skipped or
+    /// interrupted. An entry goes once the worker is done with it.
+    kept: Vec<Kept>,
     /// Speculative transcripts (never empty) since the session's last early segment.
     transcripts: HashMap<(SessionId, SegmentKey), String>,
+}
+
+impl SpecState {
+    fn is_kept(&self, generation: u64) -> bool {
+        self.kept.iter().any(|k| k.generation == generation)
+    }
 }
 
 impl SpecControl {
@@ -155,31 +181,54 @@ impl SpecControl {
     fn supersede(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.generation += 1;
-        if state.running.is_some_and(|g| !state.kept.contains(&g)) {
-            self.interrupt.trigger();
-        }
+        self.interrupt_if_useless(&state);
         state.generation
     }
 
-    /// Invalidates every queued or running speculation, kept or not.
-    fn abandon(&self) {
-        self.state.lock().unwrap().kept.clear();
+    /// Interrupts the running speculation if it is neither the latest nor kept.
+    fn interrupt_if_useless(&self, state: &SpecState) {
+        if state.running.is_some_and(|g| g != state.generation && !state.is_kept(g)) {
+            self.interrupt.trigger();
+        }
+    }
+
+    /// Invalidates every queued or running speculation of `session`, kept or not (and those of
+    /// other sessions that are not kept).
+    fn abandon(&self, session: SessionId) {
+        self.state.lock().unwrap().kept.retain(|k| k.session != session);
         self.supersede();
     }
 
-    /// Keeps the latest speculation whatever comes next.
-    fn keep(&self) {
+    /// Keeps the latest speculation, of `session`, whatever comes next: it will be reused for
+    /// `reuse`. A long pause's replaces the previous long pause's, which the ending can no longer
+    /// be cut at.
+    fn keep(&self, session: SessionId, reuse: Reuse) {
         let mut state = self.state.lock().unwrap();
+        if reuse == Reuse::Cut {
+            state.kept.retain(|k| k.session != session || k.reuse != Reuse::Cut);
+        }
         let generation = state.generation;
-        // Older kept speculations have long finished.
-        state.kept.retain(|&g| g + 16 > generation);
-        state.kept.push(generation);
+        // Unless the worker is already done with it.
+        if generation > state.taken || state.running == Some(generation) {
+            state.kept.push(Kept { session, generation, reuse });
+        }
+        self.interrupt_if_useless(&state);
+    }
+
+    /// Stops keeping `session`'s speculation for `reuse`.
+    fn release(&self, session: SessionId, reuse: Reuse) {
+        let mut state = self.state.lock().unwrap();
+        state.kept.retain(|k| k.session != session || k.reuse != reuse);
+        self.interrupt_if_useless(&state);
     }
 
     /// Worker side: claims the right to run a speculation of `generation`.
     fn begin(&self, generation: u64) -> bool {
         let mut state = self.state.lock().unwrap();
-        if state.generation != generation && !state.kept.contains(&generation) {
+        state.taken = generation;
+        // Kept speculations before this one have been run.
+        state.kept.retain(|k| k.generation >= generation);
+        if state.generation != generation && !state.is_kept(generation) {
             return false;
         }
         state.running = Some(generation);
@@ -188,7 +237,10 @@ impl SpecControl {
     }
 
     fn end(&self) {
-        self.state.lock().unwrap().running = None;
+        let mut state = self.state.lock().unwrap();
+        if let Some(generation) = state.running.take() {
+            state.kept.retain(|k| k.generation != generation);
+        }
     }
 
     fn is_ready(&self, session: SessionId, key: SegmentKey) -> bool {
@@ -299,12 +351,14 @@ impl Dictation {
                     send(&self.jobs, Job::Speculate { session, generation, segment });
                 }
                 Some(Step::Keep(key)) => {
-                    self.spec.keep();
+                    self.spec.keep(session, Reuse::Cut);
                     send(&self.jobs, Job::PolishAhead { session, key });
                 }
                 Some(Step::Segment { segment, reuses }) => {
+                    // The ending will start after this segment: no cut before it.
+                    self.spec.release(session, Reuse::Cut);
                     if reuses {
-                        self.spec.keep();
+                        self.spec.keep(session, Reuse::Segment);
                     } else {
                         self.spec.supersede();
                     }
@@ -328,6 +382,9 @@ impl Dictation {
         let (segments, useless) = rec.speculator.end(ending, |key| self.spec.is_ready(session, key));
         if useless {
             self.spec.supersede();
+        } else {
+            // The next recording's pauses must not interrupt what `Finish` will reuse.
+            self.spec.keep(session, Reuse::Finish);
         }
         let heard = !segments.is_empty() || rec.segmenter.heard_speech();
         send(&self.jobs, Job::Finish { session: rec.session, segments, released });
@@ -337,7 +394,7 @@ impl Dictation {
     /// Discards the recording and any work queued for it.
     pub fn cancel(&mut self) {
         if let Some(rec) = self.current.take() {
-            self.spec.abandon();
+            self.spec.abandon(rec.session);
             send(&self.jobs, Job::Abort { session: rec.session });
         }
     }
@@ -528,11 +585,13 @@ mod tests {
     }
 
     /// Returns "w<number of samples>"; can block the first speculation until it is interrupted,
-    /// or make every speculation take a while (and stop early if interrupted).
+    /// make every speculation take a while (and stop early if interrupted), or return nothing
+    /// for speculations.
     struct Fake {
         calls: Arc<Calls>,
         block_first_speculation: bool,
         speculation_takes: Duration,
+        empty_speculations: bool,
     }
 
     impl Transcriber for Fake {
@@ -554,6 +613,9 @@ mod tests {
                             return Ok(None);
                         }
                         std::thread::sleep(Duration::from_millis(1));
+                    }
+                    if self.empty_speculations {
+                        return Ok(Some(String::new()));
                     }
                 }
                 None => {
@@ -591,11 +653,16 @@ mod tests {
         speculation_takes: Duration,
         polisher: Option<Arc<Polisher>>,
     ) -> Rig {
+        let calls = Arc::new(Calls::default());
+        let fake = Fake { calls, block_first_speculation, speculation_takes, empty_speculations: false };
+        rig_from(fake, polisher)
+    }
+
+    fn rig_from(fake: Fake, polisher: Option<Arc<Polisher>>) -> Rig {
         let (jobs_tx, jobs_rx) = crossbeam_channel::unbounded();
         let (done_tx, done_rx) = crossbeam_channel::unbounded();
         let spec = SpecControl::new().unwrap();
-        let calls = Arc::new(Calls::default());
-        let fake = Fake { calls: calls.clone(), block_first_speculation, speculation_takes };
+        let calls = fake.calls.clone();
         let worker = Worker::new(fake, spec.clone(), TextOptions::default(), true).with_polisher(polisher);
         let worker = std::thread::spawn(move || worker.run(jobs_rx, done_tx));
         let dictation = Dictation::new(jobs_tx, spec, Some(Vad::new().unwrap()));
@@ -713,6 +780,106 @@ mod tests {
         let [samples] = direct[..] else { panic!("one transcription after the release: {direct:?}") };
         let secs = samples as f64 / 16_000.0;
         assert!(secs < 3.5, "only the last sentence (2.2 s + padding), not {secs:.1}s");
+    }
+
+    #[test]
+    fn a_cut_whose_speculation_came_to_nothing_is_transcribed_in_one_piece() {
+        let calls = Arc::new(Calls::default());
+        let fake = Fake {
+            calls,
+            block_first_speculation: false,
+            speculation_takes: Duration::ZERO,
+            empty_speculations: true,
+        };
+        let mut rig = rig_from(fake, None);
+        rig.dictation.start(16_000, Style::Plain);
+        feed(&mut rig.dictation, &jfk_until(10.4)); // pause, one more sentence, release
+        rig.dictation.stop(Instant::now()).unwrap();
+        let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(done.speculation, Speculation::None, "empty speculations are not kept");
+        let text = done.text.unwrap();
+        assert_eq!(text.split_whitespace().count(), 1, "one piece: {text}");
+        let calls = rig.calls.clone();
+        finish(rig);
+        let direct = calls.direct_samples.lock().unwrap().clone();
+        let [samples] = direct[..] else { panic!("one transcription after the release: {direct:?}") };
+        let secs = samples as f64 / 16_000.0;
+        assert!(secs > 9.5, "both parts of the cut, not {secs:.1}s");
+    }
+
+    /// Speaks, pauses briefly and releases while the (slow) speculation is still running, then
+    /// does `next` with the dictation; the first recording's text must reuse that speculation.
+    fn finish_reuses_speculation_despite(next: impl FnOnce(&mut Dictation)) {
+        let mut rig = rig_full(false, Duration::from_millis(300), None);
+        rig.dictation.start(16_000, Style::Plain);
+        feed(&mut rig.dictation, &jfk_until(2.12 + 0.3)); // "And so, my fellow Americans"
+        rig.dictation.stop(Instant::now()).unwrap();
+        next(&mut rig.dictation);
+        let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(done.speculation, Speculation::Hit);
+        rig.dictation.cancel();
+        finish(rig);
+    }
+
+    #[test]
+    fn the_next_recording_does_not_interrupt_what_finish_will_reuse() {
+        finish_reuses_speculation_despite(|d| {
+            d.start(16_000, Style::Plain);
+            feed(d, &jfk_between(3.29, 4.31 + 0.3)); // "ask not", a pause
+        });
+    }
+
+    #[test]
+    fn cancelling_the_next_recording_does_not_interrupt_what_finish_will_reuse() {
+        finish_reuses_speculation_despite(|d| {
+            d.start(16_000, Style::Plain);
+            d.cancel();
+        });
+    }
+
+    #[test]
+    fn a_long_pause_releases_the_previous_long_pause() {
+        let spec = SpecControl::new().unwrap();
+        let first = spec.supersede();
+        spec.keep(1, Reuse::Cut);
+        let other = spec.supersede();
+        spec.keep(2, Reuse::Cut); // another session's
+        let second = spec.supersede();
+        spec.keep(1, Reuse::Cut);
+        assert!(!spec.begin(first), "the ending can't be cut at the first pause any more");
+        assert!(spec.begin(other));
+        spec.end();
+        assert!(spec.begin(second));
+        spec.end();
+    }
+
+    #[test]
+    fn abandoning_a_session_releases_only_its_speculations() {
+        let spec = SpecControl::new().unwrap();
+        let stopped = spec.supersede();
+        spec.keep(1, Reuse::Finish);
+        let cancelled = spec.supersede();
+        spec.keep(2, Reuse::Cut);
+        spec.abandon(2);
+        assert!(spec.begin(stopped), "the stopped session's Finish still reuses it");
+        spec.end();
+        assert!(!spec.begin(cancelled));
+    }
+
+    #[test]
+    fn a_speculation_is_kept_only_until_the_worker_is_done_with_it() {
+        let spec = SpecControl::new().unwrap();
+        let first = spec.supersede();
+        spec.keep(1, Reuse::Segment);
+        assert!(spec.begin(first));
+        spec.end();
+        spec.keep(1, Reuse::Finish); // too late: already done
+        assert!(spec.state.lock().unwrap().kept.is_empty());
+        spec.supersede(); // a generation that never gets a job (superseded at the release)
+        spec.keep(1, Reuse::Finish);
+        let next = spec.supersede();
+        assert!(spec.begin(next));
+        assert!(spec.state.lock().unwrap().kept.is_empty(), "passed over by the worker");
     }
 
     /// How often the polish hotkey's rewrite started before speculation fired at short pauses:

@@ -17,11 +17,12 @@ pub enum Step {
     /// Supersede the speculations under way (except kept ones), then transcribe this one
     /// speculatively.
     Speculate(FinalSegment),
-    /// Keep the latest speculation (of this key) whatever comes next, and start polishing its
-    /// text: the pause is long.
+    /// Keep the latest speculation (of this key) whatever comes next, instead of the previous
+    /// long pause's, and start polishing its text: the pause is long.
     Keep(SegmentKey),
-    /// Transcribe an early segment. If `reuses` the latest speculation, keep that speculation;
-    /// otherwise supersede the speculations under way.
+    /// Transcribe an early segment; the previous long pause's speculation is of no further use.
+    /// If `reuses` the latest speculation, keep that speculation; otherwise supersede the
+    /// speculations under way.
     Segment { segment: FinalSegment, reuses: bool },
 }
 
@@ -29,8 +30,9 @@ pub enum Step {
 pub struct Speculator {
     /// Key of the latest speculation.
     speculated: Option<SegmentKey>,
-    /// Keys of speculations kept at long pauses: done or sure to be.
-    kept: Vec<SegmentKey>,
+    /// Key of the latest long pause's speculation, kept because the ending can be cut there:
+    /// done or sure to be.
+    cut_at: Option<SegmentKey>,
 }
 
 impl Speculator {
@@ -45,10 +47,11 @@ impl Speculator {
                 Some(Step::Speculate(snapshot))
             }
             SegmentEvent::LongPause(key) => (self.speculated == Some(key)).then(|| {
-                self.kept.push(key);
+                self.cut_at = Some(key);
                 Step::Keep(key)
             }),
             SegmentEvent::Segment(segment) => {
+                self.cut_at = None;
                 let reuses = self.speculated.take() == Some(segment.key);
                 Some(Step::Segment { segment, reuses })
             }
@@ -58,7 +61,7 @@ impl Speculator {
     /// The segments to transcribe at the end (`ready` tells which speculative transcripts are
     /// done), and whether the speculations under way are no use for them (supersede them).
     pub fn end(&self, ending: Ending, ready: impl Fn(SegmentKey) -> bool) -> (Vec<FinalSegment>, bool) {
-        let segments = ending.segments(|key| ready(key) || self.kept.contains(&key), self.speculated);
+        let segments = ending.segments(|key| ready(key) || self.cut_at == Some(key), self.speculated);
         let useless = !segments.iter().any(|s| Some(s.key) == self.speculated);
         (segments, useless)
     }
@@ -79,6 +82,16 @@ mod tests {
         assert!(s.step(SegmentEvent::LongPause(SegmentKey { start: 0, end: 50 })).is_none(), "an older key");
         let key = SegmentKey { start: 0, end: 100 };
         assert!(matches!(s.step(SegmentEvent::LongPause(key)), Some(Step::Keep(k)) if k == key));
+    }
+
+    #[test]
+    fn an_early_segment_ends_the_cut_at_a_long_pause() {
+        let mut s = Speculator::new();
+        s.step(SegmentEvent::Pause(segment(0, 100)));
+        s.step(SegmentEvent::LongPause(SegmentKey { start: 0, end: 100 }));
+        assert_eq!(s.cut_at, Some(SegmentKey { start: 0, end: 100 }));
+        s.step(SegmentEvent::Segment(segment(0, 100)));
+        assert_eq!(s.cut_at, None);
     }
 
     #[test]
