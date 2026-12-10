@@ -18,7 +18,7 @@ env:
   CARGO_TERM_COLOR: always
   # Tests use the dev profile; the engine crate is still built with opt-level 3 (Cargo.toml).
   # Pinned model revision; bump together with crates/dictum-engine/src/model.rs.
-  MODEL_CACHE_KEY: parakeet-tdt-0.6b-v3-int8-8f23f0c
+  MODEL_CACHE_KEY: parakeet-tdt-0.6b-v3-int8-8f23f0c-fp32dec
 
 jobs:
   lint:

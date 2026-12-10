@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, select};
-use dictum_engine::model::PARAKEET_TDT_V3_INT8;
 use dictum_engine::{Parakeet, Vad};
 
 use crate::audio::Mic;
@@ -302,7 +301,7 @@ pub(crate) fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
 }
 
 fn load_engine(config: &Config, models_dir: &std::path::Path, board: &Board) -> Result<Parakeet> {
-    let spec = &PARAKEET_TDT_V3_INT8;
+    let spec = config.model.spec();
     let dir = spec.dir_in(models_dir);
     if !spec.is_installed(&dir) {
         log::info!("downloading speech model to {}", dir.display());
