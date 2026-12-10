@@ -10,6 +10,7 @@
 //! insertion.
 
 mod boost;
+mod mel;
 pub mod model;
 mod parakeet;
 mod resample;

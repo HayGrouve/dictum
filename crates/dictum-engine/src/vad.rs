@@ -22,7 +22,7 @@ pub struct Vad {
 
 impl Vad {
     pub fn new() -> Result<Self> {
-        let session = session::build(Source::Memory(MODEL), 1, Device::Cpu)?;
+        let session = session::build(Source::Memory(MODEL), 1, Device::Cpu, false)?;
         Ok(Self { session, state: vec![0.0; STATE_LEN], input: vec![0.0; CONTEXT + VAD_WINDOW] })
     }
 

@@ -34,6 +34,26 @@ pub enum DeviceSetting {
     Gpu,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum ModelSetting {
+    /// Parakeet TDT 0.6B v3 (25 European languages, including English and Bulgarian).
+    #[default]
+    #[serde(rename = "parakeet-v3", alias = "multilingual")]
+    ParakeetV3,
+    /// Parakeet TDT 0.6B v2 (English-only; lower English WER and smaller decoder).
+    #[serde(rename = "parakeet-v2", alias = "english")]
+    ParakeetV2,
+}
+
+impl ModelSetting {
+    pub fn spec(self) -> &'static dictum_engine::model::ModelSpec {
+        match self {
+            ModelSetting::ParakeetV3 => &dictum_engine::model::PARAKEET_TDT_V3_INT8,
+            ModelSetting::ParakeetV2 => &dictum_engine::model::PARAKEET_TDT_V2_INT8,
+        }
+    }
+}
+
 /// The second hotkey: dictations rewritten by Claude into a clean coding prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -95,6 +115,7 @@ pub struct Config {
     pub indicator: bool,
     pub microphone: String,
     pub device: DeviceSetting,
+    pub model: ModelSetting,
     pub threads: usize,
     pub model_dir: Option<PathBuf>,
     pub max_recording_secs: u32,
@@ -119,6 +140,7 @@ impl Default for Config {
             indicator: true,
             microphone: String::new(),
             device: DeviceSetting::Cpu,
+            model: ModelSetting::ParakeetV3,
             threads: 0,
             model_dir: None,
             max_recording_secs: 600,
@@ -351,6 +373,9 @@ microphone = ""
 # "cpu" (default, fast everywhere) or "gpu" (DirectML on Windows, CoreML on macOS).
 device = "cpu"
 
+# "parakeet-v3" (default, 25 European languages) or "parakeet-v2" (English-only, lower English WER).
+model = "parakeet-v3"
+
 # Threads for speech recognition; 0 = automatic.
 threads = 0
 
@@ -418,6 +443,16 @@ mod tests {
         let expected = vec!["Claude Code".to_string(), "Vercel".to_string()];
         assert_eq!(c.engine_options().vocabulary, expected);
         assert_eq!(c.text_options().vocabulary, expected);
+    }
+
+    #[test]
+    fn model_setting_selects_spec() {
+        assert_eq!(Config::parse("").unwrap().model, ModelSetting::ParakeetV3);
+        assert_eq!(Config::parse("model = \"multilingual\"\n").unwrap().model, ModelSetting::ParakeetV3);
+        let en = Config::parse("model = \"parakeet-v2\"\n").unwrap();
+        assert_eq!(en.model, ModelSetting::ParakeetV2);
+        assert_eq!(en.model.spec().id, dictum_engine::model::PARAKEET_TDT_V2_INT8.id);
+        assert_eq!(Config::parse("model = \"english\"\n").unwrap().model, ModelSetting::ParakeetV2);
     }
 
     #[test]

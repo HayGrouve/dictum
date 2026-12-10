@@ -27,7 +27,16 @@ pub(crate) enum Source<'a> {
 }
 
 /// Builds an ONNX Runtime session tuned for low-latency, single-stream inference.
-pub(crate) fn build(source: Source<'_>, threads: usize, device: Device) -> Result<Session> {
+///
+/// Pass `dynamic_shapes = true` for models whose sequence length varies every call (encoder,
+/// decoder): ONNX Runtime's memory-pattern planner hurts rather than helps when shapes change
+/// each run.
+pub(crate) fn build(
+    source: Source<'_>,
+    threads: usize,
+    device: Device,
+    dynamic_shapes: bool,
+) -> Result<Session> {
     let built: ort::Result<Session> = (|| {
         let mut builder = Session::builder(environment()?)?
             // ort defaults to automatic EP selection, which on macOS always adds CoreML, even for
@@ -36,6 +45,14 @@ pub(crate) fn build(source: Source<'_>, threads: usize, device: Device) -> Resul
             .with_auto_device(AutoDevicePolicy::PreferCPU)?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_inter_threads(1)?;
+        if dynamic_shapes {
+            builder = builder.with_memory_pattern(false)?;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if device == Device::Cpu {
+            // Avoid 16-bit U8S8 accumulator overflow on x86-64 CPUs without AVX-VNNI.
+            builder = builder.with_precise_qmm()?;
+        }
         if threads > 0 {
             builder = builder.with_intra_threads(threads)?;
         }

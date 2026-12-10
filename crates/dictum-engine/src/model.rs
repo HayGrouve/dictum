@@ -21,8 +21,9 @@ pub struct ModelSpec {
     pub files: &'static [ModelFile],
 }
 
-/// Parakeet TDT 0.6B v3 (25 European languages, punctuation + capitalisation), int8 weights.
-/// Pinned to an exact repository revision so checksums never drift.
+/// Parakeet TDT 0.6B v3 (25 European languages, punctuation + capitalisation): int8 encoder
+/// paired with the full-precision FP32 decoder/joint for noticeably lower WER on spontaneous
+/// and accented speech. Pinned to an exact repository revision so checksums never drift.
 pub const PARAKEET_TDT_V3_INT8: ModelSpec = ModelSpec {
     id: "parakeet-tdt-0.6b-v3-int8",
     base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
@@ -33,19 +34,38 @@ pub const PARAKEET_TDT_V3_INT8: ModelSpec = ModelSpec {
             sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
         },
         ModelFile {
-            name: "nemo128.onnx",
-            size: 139_764,
-            sha256: "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
-        },
-        ModelFile {
-            name: "decoder_joint-model.int8.onnx",
-            size: 18_202_004,
-            sha256: "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+            name: "decoder_joint-model.onnx",
+            size: 72_520_893,
+            sha256: "e978ddf6688527182c10fde2eb4b83068421648985ef23f7a86be732be8706c1",
         },
         ModelFile {
             name: "encoder-model.int8.onnx",
             size: 652_183_999,
             sha256: "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+        },
+    ],
+};
+
+/// Parakeet TDT 0.6B v2 (English-only, punctuation + capitalisation): int8 encoder paired with
+/// the FP32 decoder/joint. Lower English WER and smaller decoder than v3 for English-only users.
+pub const PARAKEET_TDT_V2_INT8: ModelSpec = ModelSpec {
+    id: "parakeet-tdt-0.6b-v2-int8",
+    base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85",
+    files: &[
+        ModelFile {
+            name: "vocab.txt",
+            size: 9_384,
+            sha256: "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d",
+        },
+        ModelFile {
+            name: "decoder_joint-model.onnx",
+            size: 35_792_059,
+            sha256: "cbb52a07bd70ab5b67f8439d4b3cd8704b18467b4430bcacb5adabe154b8d191",
+        },
+        ModelFile {
+            name: "encoder-model.int8.onnx",
+            size: 652_184_014,
+            sha256: "3e0581fda6ab843888b51e56d7ee78b6d5bc3237ec113af1f732d1d5286aa155",
         },
     ],
 };
@@ -212,11 +232,12 @@ mod tests {
 
     #[test]
     fn manifest_is_consistent() {
-        let spec = &PARAKEET_TDT_V3_INT8;
-        assert!(spec.total_size() > 600_000_000);
-        for f in spec.files {
-            assert_eq!(f.sha256.len(), 64, "{}", f.name);
-            assert!(f.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+        for spec in [&PARAKEET_TDT_V3_INT8, &PARAKEET_TDT_V2_INT8] {
+            assert!(spec.total_size() > 600_000_000);
+            for f in spec.files {
+                assert_eq!(f.sha256.len(), 64, "{}", f.name);
+                assert!(f.sha256.chars().all(|c| c.is_ascii_hexdigit()));
+            }
         }
     }
 
