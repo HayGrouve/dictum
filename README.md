@@ -110,13 +110,13 @@ clock with real transcription times):
 | Accuracy (LibriSpeech dev-clean sample + JFK) | **2.5 % WER** |
 | Speed (4 vCPU slice of a Ryzen 5 5600G, WSL) | **~19× faster than real time** on CPU (11 s of speech → 0.57 s) |
 | Speed (GitHub's Windows runner, only 2 vCPUs) | ~6× faster than real time (11 s → 1.9 s) |
-| Text ready after you release the key (median of 13 dictations) | **≈ 0 ms** if you let go ≥ 1 s after the last word; **≈ 0.2–0.4 s** if you let go 150–400 ms after it (was ≈ 0.35–0.55 s); slowest ~0.5–0.9 s, more on a busy machine |
+| Text ready after you release the key (median of 13 dictations) | **≈ 0 ms** if you let go ≥ 1 s after the last word; **≈ 0.15–0.3 s** if you let go 250–400 ms after it (≈ 0.35 s without early speculation; letting go sooner gains little); slowest ~0.6 s; slower machines take longer |
 | 150 s continuous dictation | split at pauses and transcribed while you talk; ≈ 0 ms left at release, 2.5 % WER |
 
 Inference speed scales with physical cores (ONNX Runtime uses one thread per core by default;
 override with `threads`). Speculation makes it matter less for typical dictation: most of the
-work is done while you talk, leaving ≈ 0.2–0.4 s after a quick release, and none if you wait a
-second before letting go.
+work is done while you talk, leaving ≈ 0.15–0.3 s if you let go a quarter of a second after
+the last word, and none if you wait a second.
 
 How: the model stays loaded and warmed up; the microphone stream stays open but paused (so
 starting costs milliseconds and Windows doesn't show the mic as in use); Silero VAD trims silence
@@ -124,7 +124,8 @@ and finds pauses; each pause (from ~150–250 ms after the last word) triggers a
 transcription whose result is reused if you release without saying more, and cancelled
 mid-inference if you keep talking (in a long stretch of speech, a short pause counts only once a
 quarter more has been said since the last one, so the extra work stays bounded). If you say more
-after a pause of a second or more, only that last part is left to transcribe at release. See
+after a pause of a second or more, only that last part is left to transcribe at release (if it
+is at most half of the speech). See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Privacy
