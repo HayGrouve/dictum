@@ -232,7 +232,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         WM_RENDERFORMAT => {
-            clipboard::render_requested(wparam as u32);
+            clipboard::render_requested(hwnd, wparam as u32);
             0
         }
         WM_RENDERALLFORMATS => {
@@ -240,7 +240,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         WM_DESTROYCLIPBOARD => {
-            clipboard::ownership_lost();
+            clipboard::ownership_lost(hwnd);
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

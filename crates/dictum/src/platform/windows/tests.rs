@@ -243,6 +243,41 @@ fn paste_inserts_text_and_restores_clipboard() {
 }
 
 #[test]
+fn async_destroy_clipboard_does_not_wipe_new_offer() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("async_destroy_clipboard");
+    let ui = create_ui(false, false).unwrap();
+    let owner = ui.hwnd();
+    // Make `owner` (this thread) the current clipboard owner, just as `restore` leaves it after
+    // a previous dictation.
+    if clipboard::set_text(owner, "previous").is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+    // Offer delayed text from a worker thread while the main thread is NOT pumping messages, so
+    // the asynchronous WM_DESTROYCLIPBOARD queued by EmptyClipboard() arrives after offer_text()
+    // has installed the new deferred text.
+    let offer = {
+        let owner = owner as usize;
+        std::thread::spawn(move || clipboard::offer_text(owner as HWND, "fresh dictation"))
+    };
+    // Pause briefly without pumping so an async WM_DESTROYCLIPBOARD lands after offer_text sets
+    // DEFERRED, then pump in case Windows ever delivers it synchronously.
+    std::thread::sleep(Duration::from_millis(20));
+    pump_until("offer_text", || offer.is_finished());
+    offer.join().unwrap().unwrap();
+    // Dispatch any queued WM_DESTROYCLIPBOARD on the main thread.
+    pump_for(Duration::from_millis(50));
+    // Reading CF_UNICODETEXT must still render the new text (not NULL).
+    let reader = {
+        let owner = owner as usize;
+        std::thread::spawn(move || clipboard::read_text(owner as HWND))
+    };
+    pump_until("delayed render", || reader.is_finished());
+    assert_eq!(reader.join().unwrap().as_deref(), Some("fresh dictation"));
+}
+
+#[test]
 fn back_to_back_pastes_wait_for_the_restore() {
     let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     let _watchdog = Watchdog::new("back_to_back_pastes");

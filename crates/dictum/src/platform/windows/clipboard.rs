@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardSequenceNumber,
-    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 
@@ -142,6 +142,8 @@ fn utf16_bytes(text: &str) -> Vec<u8> {
 
 /// Text waiting to be rendered on request, and whether that happened.
 struct Deferred {
+    /// The window that owns this delayed clipboard offer (`HWND` as `usize`).
+    owner: usize,
     text: Option<Vec<u8>>,
     /// Ctrl+V has been sent; renders from now on are the paste itself.
     armed: bool,
@@ -153,22 +155,23 @@ struct Deferred {
 }
 
 impl Deferred {
-    const fn new(text: Option<Vec<u8>>) -> Self {
-        Self { text, armed: false, rendered: false, rendered_early: false, sequence: 0 }
+    const fn new(owner: usize, text: Option<Vec<u8>>) -> Self {
+        Self { owner, text, armed: false, rendered: false, rendered_early: false, sequence: 0 }
     }
 }
 
-static DEFERRED: Mutex<Deferred> = Mutex::new(Deferred::new(None));
+static DEFERRED: Mutex<Deferred> = Mutex::new(Deferred::new(0, None));
 static RENDERED: Condvar = Condvar::new();
 
 /// Offers `text` with delayed rendering (see module docs), hidden from clipboard history.
 ///
-/// No lock may be held across clipboard calls: EmptyClipboard synchronously sends
-/// WM_DESTROYCLIPBOARD to the previous owner, which is often our own window.
+/// No lock may be held across clipboard calls: `EmptyClipboard` notifies the previous owner with
+/// `WM_DESTROYCLIPBOARD` (synchronously if on the same thread, asynchronously via
+/// `SendNotifyMessage` across threads).
 pub fn offer_text(owner: HWND, text: &str) -> Result<()> {
     let open = Open::new(owner)?;
     unsafe { EmptyClipboard() };
-    *DEFERRED.lock().unwrap() = Deferred::new(Some(utf16_bytes(text)));
+    *DEFERRED.lock().unwrap() = Deferred::new(owner as usize, Some(utf16_bytes(text)));
     unsafe { SetClipboardData(CF_UNICODETEXT, std::ptr::null_mut()) };
     mark_private();
     drop(open);
@@ -185,11 +188,14 @@ pub fn arm() {
 }
 
 /// WM_RENDERFORMAT handler (the clipboard is already open by the requesting app).
-pub fn render_requested(format: u32) {
+pub fn render_requested(hwnd: HWND, format: u32) {
     if format != CF_UNICODETEXT {
         return;
     }
     let mut deferred = DEFERRED.lock().unwrap();
+    if deferred.owner != hwnd as usize {
+        return;
+    }
     if let Some(bytes) = deferred.text.take() {
         if let Err(e) = set(CF_UNICODETEXT, &bytes) {
             log::error!("failed to render clipboard text: {e:#}");
@@ -206,15 +212,27 @@ pub fn render_requested(format: u32) {
 
 /// WM_RENDERALLFORMATS handler: our window is going away while still owning delayed data.
 pub fn render_all(owner: HWND) {
-    let pending = DEFERRED.lock().unwrap().text.is_some();
+    let pending = {
+        let deferred = DEFERRED.lock().unwrap();
+        deferred.owner == owner as usize && deferred.text.is_some()
+    };
     if pending && let Ok(_open) = Open::new(owner) {
-        render_requested(CF_UNICODETEXT);
+        render_requested(owner, CF_UNICODETEXT);
     }
 }
 
 /// WM_DESTROYCLIPBOARD handler: someone else replaced the clipboard.
-pub fn ownership_lost() {
-    DEFERRED.lock().unwrap().text = None;
+///
+/// When our own worker thread calls `EmptyClipboard` while `hwnd` already owns the clipboard
+/// (e.g. left owning it by a previous `restore`), Windows delivers `WM_DESTROYCLIPBOARD`
+/// asynchronously to the main thread. It can arrive after `offer_text` has already installed the
+/// new delayed text and re-acquired ownership; checking both `deferred.owner` and
+/// `GetClipboardOwner()` prevents a stale self-notification from wiping the new offer.
+pub fn ownership_lost(hwnd: HWND) {
+    let mut deferred = DEFERRED.lock().unwrap();
+    if deferred.owner == hwnd as usize && unsafe { GetClipboardOwner() } != hwnd {
+        deferred.text = None;
+    }
 }
 
 /// Waits until the paste target has read the offered text. Returns whether it did, and the
@@ -247,6 +265,7 @@ pub fn set_text(owner: HWND, text: &str) -> Result<u32> {
     {
         let _open = Open::new(owner)?;
         unsafe { EmptyClipboard() };
+        DEFERRED.lock().unwrap().text = None;
         set(CF_UNICODETEXT, &bytes)?;
         mark_private();
     }
@@ -256,6 +275,7 @@ pub fn set_text(owner: HWND, text: &str) -> Result<u32> {
 pub fn restore(owner: HWND, saved: &Saved) -> Result<()> {
     let _open = Open::new(owner)?;
     unsafe { EmptyClipboard() };
+    DEFERRED.lock().unwrap().text = None;
     for (format, bytes) in &saved.formats {
         if let Err(e) = set(*format, bytes) {
             log::debug!("could not restore clipboard format {format}: {e}");
