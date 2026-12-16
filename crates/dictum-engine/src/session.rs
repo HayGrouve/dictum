@@ -28,9 +28,9 @@ pub(crate) enum Source<'a> {
 
 /// Builds an ONNX Runtime session tuned for low-latency, single-stream inference.
 ///
-/// Pass `dynamic_shapes = true` for models whose sequence length varies every call (encoder,
-/// decoder): ONNX Runtime's memory-pattern planner hurts rather than helps when shapes change
-/// each run.
+/// Pass `dynamic_shapes = true` for models whose sequence length varies every call (encoder):
+/// ONNX Runtime's memory-pattern planner hurts rather than helps when shapes change each run.
+/// Models with fixed single-frame shapes (decoder, VAD) should pass `false`.
 pub(crate) fn build(
     source: Source<'_>,
     threads: usize,

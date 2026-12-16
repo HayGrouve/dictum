@@ -128,9 +128,11 @@ impl Parakeet {
         };
 
         // The encoder takes seconds to load; load the decoder alongside it.
+        // The decoder's 5 input shapes are fixed on every step (single frame + LSTM states), so
+        // ORT's memory-pattern planner can reuse intermediate buffers across steps.
         let (encoder, decoder_joint) = std::thread::scope(|scope| {
             let decoder = scope
-                .spawn(|| session::build(Source::File(&decoder_path), decoder_threads, Device::Cpu, true));
+                .spawn(|| session::build(Source::File(&decoder_path), decoder_threads, Device::Cpu, false));
             let encoder = session::build(Source::File(&encoder_path), options.threads, options.device, true);
             let decoder = decoder.join().unwrap_or_else(|_| Err(anyhow::anyhow!("model loading panicked")));
             (encoder, decoder)

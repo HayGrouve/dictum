@@ -10,8 +10,8 @@ use anyhow::{Result, bail};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromWindow, SelectObject,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, SelectObject,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -31,6 +31,56 @@ const TIMER: usize = 1;
 /// Gap between the indicator and the bottom of the work area (above the taskbar), logical px.
 const MARGIN: f32 = 20.0;
 
+/// Reusable 32-bit premultiplied BGRA surface for `UpdateLayeredWindow`, avoiding 30 GDI
+/// allocations per second on the main (keyboard hook) thread.
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    width: u32,
+    height: u32,
+}
+
+impl Surface {
+    fn new(width: u32, height: u32) -> Result<Self> {
+        unsafe {
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                bail!("failed to create the indicator device context");
+            }
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                bail!("failed to create the indicator bitmap");
+            }
+            let old = SelectObject(dc, bitmap);
+            Ok(Self { dc, bitmap, old, bits: bits.cast::<u8>(), width, height })
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
 struct Indicator {
     hwnd: HWND,
     meter: Arc<Mutex<Meter>>,
@@ -42,6 +92,7 @@ struct Indicator {
     /// Bottom-centre anchor on the chosen monitor (physical px) and its scale.
     anchor: (i32, i32),
     scale: f32,
+    surface: Option<Surface>,
 }
 
 thread_local! {
@@ -88,6 +139,7 @@ pub fn create(meter: Arc<Mutex<Meter>>) -> Result<HWND> {
             shown_since: Instant::now(),
             anchor: (0, 0),
             scale: 1.0,
+            surface: None,
         })
     });
     Ok(hwnd)
@@ -145,6 +197,9 @@ fn set_phase(phase: Phase) {
             ind.meter.lock().unwrap().reset();
             (ind.anchor, ind.scale) = placement();
         }
+        if phase == Phase::Hidden {
+            ind.surface = None;
+        }
         Some((ind.hwnd, was))
     }) else {
         return;
@@ -182,9 +237,9 @@ fn placement() -> ((i32, i32), f32) {
 }
 
 fn draw() {
-    let Some((hwnd, frame, anchor)) = INDICATOR.with(|i| {
-        let i = i.borrow();
-        let ind = i.as_ref()?;
+    let Some((hwnd, frame, anchor, mut surface)) = INDICATOR.with(|i| {
+        let mut i = i.borrow_mut();
+        let ind = i.as_mut()?;
         if ind.phase == Phase::Hidden {
             return None;
         }
@@ -198,39 +253,44 @@ fn draw() {
             meter.tick();
             meter.bars()
         };
-        Some((ind.hwnd, indicator::render(phase, &bars, ind.shown_since.elapsed(), ind.scale), ind.anchor))
+        Some((
+            ind.hwnd,
+            indicator::render(phase, &bars, ind.shown_since.elapsed(), ind.scale),
+            ind.anchor,
+            ind.surface.take(),
+        ))
     }) else {
         return;
     };
     let (width, height, pixels) = frame;
     let origin = POINT { x: anchor.0 - width as i32 / 2, y: anchor.1 - height as i32 };
-    if let Err(e) = present(hwnd, origin, width, height, &pixels) {
+    if let Err(e) = present(hwnd, origin, width, height, &pixels, &mut surface) {
         log::warn!("{e:#}");
     }
+    INDICATOR.with(|i| {
+        if let Some(ind) = i.borrow_mut().as_mut()
+            && ind.phase != Phase::Hidden
+        {
+            ind.surface = surface;
+        }
+    });
 }
 
-/// Puts premultiplied BGRA pixels on the layered window.
-fn present(hwnd: HWND, origin: POINT, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
+/// Puts premultiplied BGRA pixels on the layered window, reusing `surface` while its size matches.
+fn present(
+    hwnd: HWND,
+    origin: POINT,
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    surface: &mut Option<Surface>,
+) -> Result<()> {
+    if !surface.as_ref().is_some_and(|s| s.width == width && s.height == height) {
+        *surface = Some(Surface::new(width, height)?);
+    }
+    let surface = surface.as_ref().unwrap();
     unsafe {
-        let mut info: BITMAPINFO = std::mem::zeroed();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width as i32,
-            biHeight: -(height as i32), // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..std::mem::zeroed()
-        };
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        let mut bits = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-        if bitmap.is_null() || bits.is_null() {
-            DeleteDC(dc);
-            bail!("failed to create the indicator bitmap");
-        }
-        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
-        let old = SelectObject(dc, bitmap);
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), surface.bits, pixels.len());
         let size = SIZE { cx: width as i32, cy: height as i32 };
         let source = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
@@ -244,15 +304,12 @@ fn present(hwnd: HWND, origin: POINT, width: u32, height: u32, pixels: &[u8]) ->
             std::ptr::null_mut(),
             &origin,
             &size,
-            dc,
+            surface.dc,
             &source,
             0,
             &blend,
             ULW_ALPHA,
         );
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
         if ok == 0 {
             bail!("failed to draw the indicator");
         }

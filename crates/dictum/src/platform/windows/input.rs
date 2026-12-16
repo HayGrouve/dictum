@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
-    MapVirtualKeyW, SendInput, VK_CONTROL, VK_RETURN, VK_SHIFT, VK_TAB, VK_V,
+    MapVirtualKeyW, SendInput, VK_LCONTROL, VK_RETURN, VK_SHIFT, VK_TAB, VK_V,
 };
 
 use super::keys;
@@ -63,8 +63,12 @@ pub fn mask_menu_key() {
     let _ = send(&[key(VK_MASK, false), key(VK_MASK, true)]);
 }
 
+/// Sends Left Ctrl+V with a brief hold so apps checking async modifier state (Electron, Chromium,
+/// busy UI threads) don't miss the chord.
 pub fn paste() -> Result<()> {
-    send(&[key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)])
+    send(&[key(VK_LCONTROL, false), key(VK_V, false)])?;
+    sleep(Duration::from_millis(8));
+    send(&[key(VK_V, true), key(VK_LCONTROL, true)])
 }
 
 /// Types text as Unicode key events. Line breaks become Shift+Enter so chat apps don't send.

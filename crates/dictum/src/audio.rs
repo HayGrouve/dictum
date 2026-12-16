@@ -190,8 +190,18 @@ impl Mic {
                 let _ = tx.send(mono);
             },
             move |err| {
-                log::warn!("microphone error: {err}");
-                failed.store(true, Ordering::SeqCst);
+                // On Windows WASAPI, resuming a paused capture stream routinely flags
+                // DATA_DISCONTINUITY (reported as Xrun); the stream is healthy and must not be
+                // torn down and reopened on the next dictation.
+                if matches!(
+                    err.kind(),
+                    cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+                ) {
+                    log::debug!("microphone notice: {err}");
+                } else {
+                    log::warn!("microphone error: {err}");
+                    failed.store(true, Ordering::SeqCst);
+                }
             },
             None,
         )?;

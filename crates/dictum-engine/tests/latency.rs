@@ -261,13 +261,16 @@ fn release(jobs: &mut [(f64, Job)], at: f64, why: Kept) {
     }
 }
 
+/// Before the speed pass, speculation waited for a 448 ms pause.
+const BASELINE_PAUSE_MS: u32 = 448;
+
 /// One dictation of `audio`, released at its end: `Dictation` (`pipeline.rs`) turning the
 /// [`Speculator`]'s steps into jobs, `Worker` running them in order.
 fn dictate(vad: &mut Vad, memo: &mut Transcripts, audio: &[f32], config: Config) -> Outcome {
     vad.reset();
     let defaults = SegmenterConfig::default();
     let mut segmenter = Segmenter::new(match config {
-        Config::Baseline => SegmenterConfig { pause_ms: defaults.long_pause_ms, ..defaults },
+        Config::Baseline => SegmenterConfig { pause_ms: BASELINE_PAUSE_MS, ..defaults },
         Config::Current => defaults,
     });
     let mut speculator = Speculator::new();
