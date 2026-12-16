@@ -270,7 +270,9 @@ fn dictate(vad: &mut Vad, memo: &mut Transcripts, audio: &[f32], config: Config)
     vad.reset();
     let defaults = SegmenterConfig::default();
     let mut segmenter = Segmenter::new(match config {
-        Config::Baseline => SegmenterConfig { pause_ms: BASELINE_PAUSE_MS, ..defaults },
+        Config::Baseline => {
+            SegmenterConfig { pause_ms: BASELINE_PAUSE_MS, long_pause_ms: BASELINE_PAUSE_MS, ..defaults }
+        }
         Config::Current => defaults,
     });
     let mut speculator = Speculator::new();
