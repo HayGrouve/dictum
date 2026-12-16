@@ -499,15 +499,18 @@ pub fn insert_text(_ui: &Ui, text: &str, method: InsertMethod, restore_clipboard
             // Restore as soon as the target app has read the text (or give up waiting).
             let consumed = clipboard::wait_consumed(Duration::from_millis(1500));
             if !consumed {
-                log::warn!("the focused app did not read the pasted text");
+                // Leave the dictated text on the pasteboard (rendered concretely, not delayed) so
+                // the user can still press Cmd+V manually instead of losing what they said.
+                if let Err(e) = on_main(|| clipboard::set_text(text)) {
+                    log::warn!("could not keep unpasted text on the pasteboard: {e:#}");
+                }
+                anyhow::bail!("the focused app did not read the pasted text (left on clipboard)");
             }
             // The text is in place: restore off the caller's clock. The pass keeps the next paste
             // (and snapshot) out until that is done.
             spawn("clipboard restore", move || {
                 let _pass = pass;
-                if consumed {
-                    std::thread::sleep(RESTORE_MARGIN);
-                }
+                std::thread::sleep(RESTORE_MARGIN);
                 if let Err(e) = on_main(clipboard::restore) {
                     // The text is already in place; only the old clipboard couldn't be put back.
                     log::warn!("could not restore the clipboard: {e:#}");

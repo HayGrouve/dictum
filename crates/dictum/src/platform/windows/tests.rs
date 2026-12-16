@@ -400,7 +400,7 @@ fn paste_with_a_screenshot_on_the_clipboard() {
     eprintln!(
         "TIMING (33 MB screenshot on the clipboard): save {save:.0?}, restore {restore:.0?}; \
          paste until read: {fresh:.0?} saving then, {reused:.0?} with the snapshot \
-         (the 30 ms margin and the restore happen after the paste returns)"
+         (the {RESTORE_MARGIN:.0?} margin and the restore happen after the paste returns)"
     );
 }
 

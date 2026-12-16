@@ -21,7 +21,7 @@ const API_VERSION: &str = "2023-06-01";
 /// Longer than any sensible `timeout_ms`; a speculative request nobody waits for still ends.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Idle connections stay pooled for 15 s (ureq's default); re-warming sooner gains nothing.
-const WARM_INTERVAL: Duration = Duration::from_secs(10);
+pub const WARM_INTERVAL: Duration = Duration::from_secs(10);
 
 const INSTRUCTIONS: &str = "\
 You clean up dictated text from a web developer. The text comes from speech recognition and is \
@@ -78,12 +78,13 @@ pub trait Rewrite: Send + Sync {
 pub struct Polisher {
     rewrite: Arc<dyn Rewrite>,
     timeout: Duration,
-    warmed: Mutex<Option<Instant>>,
+    /// When the connection pool was last warmed or used by a rewrite.
+    last_activity: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Polisher {
     pub fn new(rewrite: Arc<dyn Rewrite>, timeout: Duration) -> Arc<Self> {
-        Arc::new(Self { rewrite, timeout, warmed: Mutex::new(None) })
+        Arc::new(Self { rewrite, timeout, last_activity: Arc::new(Mutex::new(None)) })
     }
 
     /// The Claude-backed polisher, or why there can't be one.
@@ -107,21 +108,25 @@ impl Polisher {
     }
 
     /// Connects to the API in the background, so the first rewrite of a dictation doesn't pay
-    /// for DNS, TCP and TLS. Called shortly after a polished dictation starts; at most once per
-    /// [`WARM_INTERVAL`].
+    /// for DNS, TCP and TLS, and long dictations keep the pooled connection alive. At most once
+    /// per [`WARM_INTERVAL`] of inactivity.
     pub fn warm(&self) {
         {
-            let mut warmed = self.warmed.lock().unwrap_or_else(|e| e.into_inner());
-            if warmed.is_some_and(|at| at.elapsed() < WARM_INTERVAL) {
+            let mut last = self.last_activity.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|at| at.elapsed() < WARM_INTERVAL) {
                 return;
             }
-            *warmed = Some(Instant::now());
+            *last = Some(Instant::now());
         }
         let rewrite = self.rewrite.clone();
+        let last_activity = self.last_activity.clone();
         let spawned = std::thread::Builder::new().name("polish-warm".into()).spawn(move || {
             let started = Instant::now();
             match rewrite.warm() {
-                Ok(()) => log::debug!("polish connection ready in {:.0?}", started.elapsed()),
+                Ok(()) => {
+                    *last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                    log::debug!("polish connection ready in {:.0?}", started.elapsed());
+                }
                 Err(e) => log::debug!("could not pre-connect for polishing: {e:#}"),
             }
         });
@@ -134,17 +139,22 @@ impl Polisher {
     pub fn start(&self, text: String) -> Pending {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let rewrite = self.rewrite.clone();
+        let last_activity = self.last_activity.clone();
+        *last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         let input = text.clone();
         let spawned = std::thread::Builder::new().name("polish".into()).spawn(move || {
             let started = Instant::now();
             let result = rewrite.rewrite(&text).and_then(|out| check(&text, out));
             match &result {
-                Ok(out) => log::debug!(
-                    "polished {} chars into {} in {:.0?}",
-                    text.chars().count(),
-                    out.chars().count(),
-                    started.elapsed()
-                ),
+                Ok(out) => {
+                    *last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                    log::debug!(
+                        "polished {} chars into {} in {:.0?}",
+                        text.chars().count(),
+                        out.chars().count(),
+                        started.elapsed()
+                    );
+                }
                 Err(e) => log::debug!("polish failed after {:.0?}: {e:#}", started.elapsed()),
             }
             let _ = tx.send(result);
@@ -372,6 +382,16 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn rewrite_counts_as_activity_for_warming() {
+        let counter = Arc::new(CountWarm(Default::default()));
+        let polisher = Polisher::new(counter.clone(), Duration::from_secs(1));
+        assert_eq!(polisher.start("hello".into()).wait().unwrap(), "hello");
+        polisher.warm();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

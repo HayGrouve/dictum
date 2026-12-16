@@ -93,6 +93,7 @@ fn write(pasteboard: &NSPasteboard, items: Vec<Retained<NSPasteboardItem>>) -> R
 
 /// Puts plain text on the pasteboard for good (no restore).
 pub fn set_text(text: &str) -> Result<()> {
+    PENDING.with(|p| p.borrow_mut().take());
     let pasteboard = general();
     pasteboard.clearContents();
     let item = NSPasteboardItem::new();

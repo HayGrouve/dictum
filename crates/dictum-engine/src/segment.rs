@@ -66,7 +66,7 @@ impl Default for SegmenterConfig {
             pad_after_ms: 400,
             pause_ms: 96,
             pause_growth_pct: 25,
-            long_pause_ms: 448,
+            long_pause_ms: 256,
             cut_pause_ms: 1_000,
             min_segment_ms: 10_000,
             split_silence_ms: 600,

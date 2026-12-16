@@ -21,9 +21,10 @@ use std::time::Duration;
 /// open (Ctrl+C would fail) or pay for a copy of it.
 pub const SNAPSHOT_DELAY: Duration = Duration::from_millis(350);
 
-/// How long to wait after the target app read the text before restoring: some apps read the
-/// clipboard twice.
-pub const RESTORE_MARGIN: Duration = Duration::from_millis(30);
+/// How long to wait after the target app read the text before restoring: restore runs off the
+/// caller's clock, and Electron/Chromium apps or clipboard listeners can read early or twice across
+/// IPC before the paste completes.
+pub const RESTORE_MARGIN: Duration = Duration::from_millis(250);
 
 /// One holder at a time, across threads; the [`Pass`] can be moved to another thread.
 pub struct Gate {

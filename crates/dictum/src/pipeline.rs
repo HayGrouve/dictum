@@ -13,7 +13,7 @@
 //! mid-inference if they are already running.
 //!
 //! Dictations started with the polish hotkey also send the full text to the [`Polisher`] once a
-//! pause gets long (`LongPause`, ~450 ms); if nothing more is said, that rewrite is the one the
+//! pause gets long (`LongPause`, 256 ms); if nothing more is said, that rewrite is the one the
 //! output waits for.
 
 use std::collections::HashMap;

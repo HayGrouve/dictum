@@ -397,9 +397,15 @@ impl Controller {
             if let Some(at) = self.warm_at
                 && Instant::now() >= at
             {
-                self.warm_at = None;
-                if let Some(polisher) = &self.polisher {
-                    polisher.warm();
+                if self.style == Style::Polish {
+                    if let Some(polisher) = &self.polisher {
+                        polisher.warm();
+                    }
+                    // Keep the pooled connection alive across long dictations without pauses;
+                    // `Polisher::warm` is a no-op if a rewrite already ran recently.
+                    self.warm_at = Some(Instant::now() + crate::polish::WARM_INTERVAL);
+                } else {
+                    self.warm_at = None;
                 }
             }
             // Safety net: a missed key-up must not leave the mic on forever. Normal releases
@@ -515,6 +521,7 @@ impl Controller {
         let recorded = self.dictation.recorded();
         let kind = if self.style == Style::Polish { " for a polished prompt" } else { "" };
         self.mode = Mode::Idle;
+        self.warm_at = None;
         let stopped = self.dictation.stop(released);
         self.board.update(|s| {
             s.recording = false;
@@ -554,6 +561,7 @@ impl Controller {
         self.dictation.cancel();
         self.discard_snapshot();
         self.mode = Mode::Idle;
+        self.warm_at = None;
         self.board.update(|s| {
             s.recording = false;
             s.hands_free = false;

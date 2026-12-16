@@ -2,10 +2,20 @@
 //!
 //! Positions are tracked with exact integer arithmetic so long recordings never drift.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::SAMPLE_RATE;
 
 const PHASES: usize = 512;
 const KAISER_BETA: f64 = 8.6;
+
+type TableEntry = (usize, Arc<[f32]>);
+type TableCache = HashMap<(u32, u32), TableEntry>;
+
+/// Polyphase filter tables cached by `(in_rate, out_rate)` so starting a dictation does not
+/// recompute ~50k sinc/Bessel entries on every recording.
+static TABLES: OnceLock<Mutex<TableCache>> = OnceLock::new();
 
 pub struct Resampler {
     in_rate: u64,
@@ -13,7 +23,7 @@ pub struct Resampler {
     /// Filter half-width in input samples.
     half: usize,
     /// `PHASES + 1` kernels of `2 * half` taps; phase `p` is centred at fractional offset `p / PHASES`.
-    table: Vec<f32>,
+    table: Arc<[f32]>,
     /// Unconsumed input; `buf[0]` is input sample `buf_start` (may be negative: leading zero padding).
     buf: Vec<f32>,
     buf_start: i64,
@@ -36,19 +46,16 @@ impl Resampler {
             in_rate,
             out_rate,
             half: 0,
-            table: Vec::new(),
+            table: Arc::from([]),
             buf: Vec::new(),
             buf_start: 0,
             next_out: 0,
             total_in: 0,
         };
         if !r.is_passthrough() {
-            let ratio = in_rate as f64 / out_rate as f64;
-            // Wider kernels when downsampling keep the transition band narrow in output terms.
-            r.half = (16.0 * ratio.max(1.0)).ceil() as usize;
-            // Cut-off just below the lower Nyquist frequency, in cycles per input sample.
-            let cutoff = 0.5 * (out_rate as f64 / in_rate as f64).min(1.0) * 0.94;
-            r.table = build_table(r.half, cutoff);
+            let (half, table) = cached_table(input_rate, output_rate);
+            r.half = half;
+            r.table = table;
             r.buf = vec![0.0; r.half];
             r.buf_start = -(r.half as i64);
         }
@@ -77,7 +84,20 @@ impl Resampler {
             self.buf.extend(std::iter::repeat_n(0.0, pad));
             self.drain(out, true);
         }
-        *self = Self::with_rates(self.in_rate as u32, self.out_rate as u32);
+        self.reset();
+    }
+
+    /// Resets the stream position while keeping the polyphase filter table intact.
+    pub fn reset(&mut self) {
+        self.buf.clear();
+        if self.is_passthrough() {
+            self.buf_start = 0;
+        } else {
+            self.buf.resize(self.half, 0.0);
+            self.buf_start = -(self.half as i64);
+        }
+        self.next_out = 0;
+        self.total_in = 0;
     }
 
     fn drain(&mut self, out: &mut Vec<f32>, flushing: bool) {
@@ -113,6 +133,24 @@ impl Resampler {
             self.buf_start += consumable as i64;
         }
     }
+}
+
+fn cached_table(input_rate: u32, output_rate: u32) -> (usize, Arc<[f32]>) {
+    let cache = TABLES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((half, table)) =
+        cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(input_rate, output_rate))
+    {
+        return (*half, Arc::clone(table));
+    }
+    let ratio = f64::from(input_rate) / f64::from(output_rate);
+    // Wider kernels when downsampling keep the transition band narrow in output terms.
+    let half = (16.0 * ratio.max(1.0)).ceil() as usize;
+    // Cut-off just below the lower Nyquist frequency, in cycles per input sample.
+    let cutoff = 0.5 * (f64::from(output_rate) / f64::from(input_rate)).min(1.0) * 0.94;
+    let table: Arc<[f32]> = build_table(half, cutoff).into();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry((input_rate, output_rate)).or_insert_with(|| (half, Arc::clone(&table)));
+    (entry.0, Arc::clone(&entry.1))
 }
 
 fn build_table(half: usize, cutoff: f64) -> Vec<f32> {
@@ -240,13 +278,17 @@ mod tests {
     #[test]
     fn reusable_after_flush() {
         let mut r = Resampler::new(48_000);
-        let mut out = Vec::new();
-        r.push(&vec![0.5; 4_800], &mut out);
-        r.flush(&mut out);
-        assert_eq!(out.len(), 1_600);
-        out.clear();
-        r.push(&vec![0.5; 4_800], &mut out);
-        r.flush(&mut out);
-        assert_eq!(out.len(), 1_600);
+        let input = sine(48_000, 440.0, 0.1);
+        let mut first = Vec::new();
+        r.push(&input, &mut first);
+        r.flush(&mut first);
+        assert_eq!(first.len(), 1_600);
+        let mut second = Vec::new();
+        r.push(&input, &mut second);
+        r.flush(&mut second);
+        assert_eq!(first, second, "flush resets state identically without rebuilding the table");
+        // A freshly constructed resampler for the same rate shares the cached table.
+        let r2 = Resampler::new(48_000);
+        assert!(Arc::ptr_eq(&r.table, &r2.table));
     }
 }
