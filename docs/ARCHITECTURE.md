@@ -57,8 +57,8 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   release → text ready (after a missed key-up, from when the key was first seen up, at most one
   ~100 ms poll after the real release), and the output log says whether a speculation was reused.
 - **`polish.rs`** — the optional second hotkey's rewrite: the Messages API called with `ureq`
-  (Claude Haiku, thinking off), instructions for clean coding prompts, and checks that reject
-  empty or runaway answers. `Polisher::start` runs a request on its own thread; the worker starts
+  (Claude Haiku, thinking off, `temperature: 0`), instructions for clean coding prompts, and checks
+  that reject empty, runaway, or duplicated answers. `Polisher::start` runs a request on its own thread; the worker starts
   one for each long pause's full text (`polish_ahead` on `LongPause`, 256 ms of silence, so
   earlier speculation doesn't mean more API calls) and `Finish` reuses it when nothing more was
   said. The output thread waits until `timeout_ms` after the release, then falls back to the
