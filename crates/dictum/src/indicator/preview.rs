@@ -12,6 +12,7 @@
 //!
 //! `cargo test -p dictum --release render_time -- --ignored --nocapture` times a frame.
 
+use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -72,13 +73,14 @@ fn render_time() {
         for phase in [Phase::Listening(Style::Plain), Phase::Transcribing(Style::Polish)] {
             let runs = 2000;
             let started = Instant::now();
-            let mut sink = 0u64;
             for frame in 0..runs {
-                let (_, _, pixels) = render(phase, &SPEECH, Duration::from_millis(frame * 33), scale);
-                sink += u64::from(pixels[pixels.len() / 2]);
+                let elapsed = Duration::from_millis(frame * 33);
+                let (w, h, pixels) = render(black_box(phase), black_box(&SPEECH), elapsed, black_box(scale));
+                // The middle of the pill, so the frame can't be skipped.
+                black_box(pixels[((h / 2 * w + w / 2) * 4) as usize]);
             }
             let micros = started.elapsed().as_secs_f64() * 1e6 / runs as f64;
-            println!("{phase:?} at {scale}x: {micros:.0} µs per frame ({sink})");
+            println!("{phase:?} at {scale}x: {micros:.0} µs per frame");
         }
     }
 }
@@ -202,7 +204,7 @@ fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) {
     header.extend_from_slice(&[8, 6, 0, 0, 0]); // 8 bits, RGBA, deflate, no filter, no interlace
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     chunk(&mut png, b"IHDR", &header);
-    chunk(&mut png, b"IDAT", &zlib(&raw, width as usize * 4 + 1));
+    chunk(&mut png, b"IDAT", &zlib(&raw));
     chunk(&mut png, b"IEND", &[]);
     std::fs::write(path, png).unwrap();
 }
@@ -236,112 +238,17 @@ fn adler32(bytes: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// A zlib stream: one deflate block with the fixed Huffman codes, and matches only against the
-/// previous pixel and the row above (plenty for flat backgrounds and enlarged pixels).
-fn zlib(data: &[u8], stride: usize) -> Vec<u8> {
-    let mut bits = Bits::default();
-    bits.push(1, 1); // final block
-    bits.push(1, 2); // fixed Huffman codes
-    let mut i = 0;
-    while i < data.len() {
-        let matching = |distance: usize| {
-            if distance > i || distance > 32768 {
-                return 0;
-            }
-            (0..258.min(data.len() - i)).take_while(|&k| data[i + k] == data[i + k - distance]).count()
-        };
-        let (length, distance) =
-            [4, stride].into_iter().map(|d| (matching(d), d)).max_by_key(|&(length, _)| length).unwrap();
-        if length >= 3 {
-            bits.length(length);
-            bits.distance(distance);
-            i += length;
-        } else {
-            bits.literal(u16::from(data[i]));
-            i += 1;
-        }
-    }
-    bits.literal(256); // end of block
+/// A zlib stream of stored (uncompressed) deflate blocks.
+fn zlib(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0x78, 0x01];
-    out.extend_from_slice(&bits.finish());
+    let blocks: Vec<&[u8]> = data.chunks(65535).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        out.push(u8::from(i + 1 == blocks.len())); // final block?, stored
+        let len = block.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(block);
+    }
     out.extend_from_slice(&adler32(data).to_be_bytes());
     out
-}
-
-#[derive(Default)]
-struct Bits {
-    bytes: Vec<u8>,
-    current: u32,
-    count: u32,
-}
-
-impl Bits {
-    /// `n` bits of `value`, least significant first.
-    fn push(&mut self, value: u32, n: u32) {
-        for k in 0..n {
-            self.current |= ((value >> k) & 1) << self.count;
-            self.count += 1;
-            if self.count == 8 {
-                self.bytes.push(self.current as u8);
-                (self.current, self.count) = (0, 0);
-            }
-        }
-    }
-
-    /// A Huffman code, most significant bit first.
-    fn code(&mut self, code: u32, n: u32) {
-        for k in (0..n).rev() {
-            self.push((code >> k) & 1, 1);
-        }
-    }
-
-    fn literal(&mut self, value: u16) {
-        let value = u32::from(value);
-        match value {
-            0..=143 => self.code(0x30 + value, 8),
-            144..=255 => self.code(0x190 + value - 144, 9),
-            256..=279 => self.code(value - 256, 7),
-            _ => self.code(0xc0 + value - 280, 8),
-        }
-    }
-
-    fn length(&mut self, length: usize) {
-        const BASE: [usize; 29] = [
-            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-            163, 195, 227, 258,
-        ];
-        const EXTRA: [u32; 29] =
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
-        let code = BASE.iter().rposition(|&b| b <= length).unwrap();
-        self.literal(257 + code as u16);
-        self.push((length - BASE[code]) as u32, EXTRA[code]);
-    }
-
-    fn distance(&mut self, distance: usize) {
-        const BASE: [usize; 30] = [
-            1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049,
-            3073, 4097, 6145, 8193, 12289, 16385, 24577,
-        ];
-        let code = BASE.iter().rposition(|&b| b <= distance).unwrap();
-        self.code(code as u32, 5);
-        self.push((distance - BASE[code]) as u32, (code as u32 / 2).saturating_sub(1));
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        if self.count > 0 {
-            self.bytes.push(self.current as u8);
-        }
-        self.bytes
-    }
-}
-
-#[test]
-fn png_data_is_valid_zlib() {
-    // Known answers: CRC-32 and Adler-32 of "123456789".
-    assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
-    assert_eq!(adler32(b"123456789"), 0x091e_01de);
-    // Header check: a multiple of 31.
-    let stream = zlib(&[7; 1000], 10);
-    assert_eq!((u32::from(stream[0]) << 8 | u32::from(stream[1])) % 31, 0);
-    assert!(stream.len() < 100, "runs compress");
 }

@@ -13,8 +13,8 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, select};
 use dictum_engine::{Parakeet, Vad};
 
+use crate::activity::{self, Activity};
 use crate::audio::Mic;
-use crate::board::Activity;
 use crate::config::{Bindings, Config, InsertMethod};
 use crate::hotkey::{Action, Hotkey, Style};
 use crate::paths::Paths;
@@ -407,13 +407,9 @@ impl Controller {
         }
     }
 
-    /// What the current recording's text will become, for the tray and the indicator: without a
-    /// polisher (no API key, say) the polish hotkey inserts plain text, and they say so.
+    /// What the current recording's text will become, as the tray and the indicator show it.
     fn shown_style(&self) -> Style {
-        match self.style {
-            Style::Polish if self.polisher.is_some() => Style::Polish,
-            _ => Style::Plain,
-        }
+        activity::shown(self.style, self.polisher.is_some())
     }
 
     /// The hotkey that started the current recording.

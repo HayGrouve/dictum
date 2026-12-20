@@ -28,8 +28,9 @@ impl Status {
 }
 
 /// Colours (sRGB) the tray icons and the indicator share: plain dictation is red while
-/// listening and amber while waiting for its text; a polished prompt is violet, which reads on
-/// the indicator's dark pill and carries a white glyph on a tray disc.
+/// listening and amber while waiting for its text (the tray uses a darker amber, see `icons.rs`);
+/// a polished prompt is violet, which reads on the indicator's dark pill and carries a white
+/// glyph on a tray disc.
 pub const RED: [u8; 3] = [0xe5, 0x48, 0x4d];
 pub const AMBER: [u8; 3] = [0xf5, 0x9e, 0x0b];
 pub const VIOLET: [u8; 3] = [0x8b, 0x5c, 0xf6];

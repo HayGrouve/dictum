@@ -68,9 +68,10 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   a free `GET /v1/models`, at most every 10 s, so the first rewrite skips DNS, TCP and TLS.
 - **`audio.rs`** — cpal input stream opened once, then paused/resumed per dictation; follows
   default-device changes; mono mixdown in the callback.
-- **`board.rs`** — what the tray (icon, tooltip) and the indicator show, from what the app is
+- **`activity.rs`** — what the tray (icon, tooltip) and the indicator show, from what the app is
   doing (`Activity`: loading, error, the recording and the queue of dictations whose text isn't
-  in yet, each with the style its text will really get; plain if the polisher is unavailable).
+  in yet, each with the style its text will really get (`shown`: plain if the polisher is
+  unavailable)). `app.rs`'s `Board` keeps one and shows it.
 - **`app.rs`** — thread wiring, model download/load, status board → tray, safety nets (missed
   key-up watchdog, max recording length, accidental taps < 250 ms). The controller asks the
   platform for a clipboard snapshot when a dictation that pastes (with `restore_clipboard`)
