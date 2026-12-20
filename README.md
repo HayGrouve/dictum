@@ -24,9 +24,11 @@ An optional second hotkey dictates polished prompts (see below).
 
 A second hotkey sends what you said to Claude, which rewrites it into the prompt you meant to
 type: self-corrections applied ("make it blue, actually scratch that, green" → "Make it green."),
-sentences repaired, misheard technical terms fixed, and longer requests structured as a goal plus
-bullet points with code names in backticks. It is tuned for prompts to AI coding assistants. The
-normal hotkey stays exactly as it is, so you can switch between the two.
+sentences repaired, misheard technical terms fixed, spoken paths and symbols written out ("app
+slash page dot tsx" → `app/page.tsx`), and longer requests structured as a goal plus bullet points
+(numbered when you count them off) with code names in backticks. It is tuned for prompts to AI
+coding assistants, in English or another language such as Bulgarian, with English technical terms
+kept in English. The normal hotkey stays exactly as it is, so you can switch between the two.
 
 It is off until you set it up in *Settings…* → *Polished prompts*: pick a hotkey ("Off" turns
 it off again) and paste your API key from console.anthropic.com. The key field then shows the
