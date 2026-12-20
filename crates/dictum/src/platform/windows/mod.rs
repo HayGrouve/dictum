@@ -68,12 +68,14 @@ impl Ui {
         self.hwnd as HWND
     }
 
-    pub fn set_status(&self, status: Status, tooltip: String, phase: Phase) {
+    /// The tray icon and tooltip, and the indicator's phase (see `indicator::Timeline::set` for
+    /// `fresh_wait`).
+    pub fn set_status(&self, status: Status, tooltip: String, phase: Phase, fresh_wait: bool) {
         *self.shared.status.lock().unwrap() = (status, tooltip);
         unsafe { PostMessageW(self.hwnd(), WM_STATUS, 0, 0) };
         if self.indicator != 0 {
-            let wparam = phase.code();
-            unsafe { PostMessageW(self.indicator as HWND, indicator::WM_PHASE, wparam, 0) };
+            let (wparam, lparam) = (phase.code(), LPARAM::from(fresh_wait));
+            unsafe { PostMessageW(self.indicator as HWND, indicator::WM_PHASE, wparam, lparam) };
         }
     }
 

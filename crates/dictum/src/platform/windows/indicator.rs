@@ -25,7 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::wide;
 use crate::indicator::{self, FPS, Meter, PAD_BOTTOM, Phase, Timeline};
 
-/// Posted with the new phase in `wparam` ([`Phase::code`]).
+/// Posted with the new phase in `wparam` ([`Phase::code`]) and whether it is a fresh wait
+/// (`indicator::Timeline::set`) in `lparam`.
 pub const WM_PHASE: u32 = WM_APP + 20;
 const TIMER: usize = 1;
 /// Gap between the indicator and the bottom of the work area (above the taskbar), logical px.
@@ -141,7 +142,7 @@ pub fn create(meter: Arc<Mutex<Meter>>) -> Result<HWND> {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_PHASE => {
-            set_phase(Phase::from_code(wparam));
+            set_phase(Phase::from_code(wparam), lparam != 0);
             0
         }
         WM_TIMER => {
@@ -154,11 +155,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     }
 }
 
-fn set_phase(phase: Phase) {
+fn set_phase(phase: Phase, fresh_wait: bool) {
     let Some((hwnd, was)) = INDICATOR.with(|i| {
         let mut i = i.borrow_mut();
         let ind = i.as_mut()?;
-        let was = ind.timeline.set(phase, Instant::now())?;
+        let was = ind.timeline.set(phase, fresh_wait, Instant::now())?;
         if was == Phase::Hidden {
             ind.meter.lock().unwrap().reset();
             (ind.anchor, ind.scale) = placement();

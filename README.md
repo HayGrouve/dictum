@@ -65,9 +65,9 @@ what gets inserted. It never takes focus and clicks pass through it. Turn it off
 
 An icon in the tray (Windows) or menu bar (macOS) shows the state (grey = ready, red =
 listening, violet with a white sparkle = listening for a polished prompt, amber = transcribing,
-amber with a violet sparkle = polishing, blue = loading, dark red with "!" = something is wrong;
-the tooltip says what) and its menu has *Settings…*, *Open log*, *Start with Windows* / *Start
-at login*, *Check for updates*, *Restart* and *Quit*.
+amber with a violet sparkle = finishing a polished prompt, blue = loading, dark red with "!" =
+something is wrong; the tooltip says what) and its menu has *Settings…*, *Open log*, *Start
+with Windows* / *Start at login*, *Check for updates*, *Restart* and *Quit*.
 Short sounds mark start/stop (can be turned off).
 
 On first launch Dictum downloads the speech model (~670 MB, checksum-verified, resumable) to

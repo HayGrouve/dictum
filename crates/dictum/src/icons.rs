@@ -58,6 +58,9 @@ pub fn rgba_sized(status: Status, size: u32) -> Vec<u8> {
     let base = color(status).map(f32::from);
     let glyph = glyph(status);
     let ink = if status == Status::TranscribingPolish { DEEP_VIOLET } else { WHITE }.map(f32::from);
+    // A slightly darker edge (one pixel at any size) keeps light discs apart from a light
+    // taskbar; dark discs need all their contrast against a dark one.
+    let rim_shade = if luminance(color(status)) < 0.15 { 1.0 } else { 0.78 };
     let mut out = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
         for x in 0..size {
@@ -69,11 +72,9 @@ pub fn rgba_sized(status: Status, size: u32) -> Vec<u8> {
                     let d = ((px - 16.0).powi(2) + (py - 16.0).powi(2)).sqrt();
                     if d <= 15.5 {
                         disc += 1;
-                        // A slightly darker edge (one pixel at any size) keeps light discs apart
-                        // from a light taskbar.
                         if d > 15.5 - scale {
                             rim += 1;
-                        } else if in_glyph(glyph, px, py) {
+                        } else if in_glyph(glyph, size, px, py) {
                             inked += 1;
                         }
                     }
@@ -88,7 +89,7 @@ pub fn rgba_sized(status: Status, size: u32) -> Vec<u8> {
                 let (rim, inked) = (rim as f32 / disc as f32, inked as f32 / disc as f32);
                 std::array::from_fn(|i| {
                     let c = (base[i] * light).min(255.0);
-                    c * (1.0 - rim - inked) + c * 0.78 * rim + ink[i] * inked
+                    c * (1.0 - rim - inked) + c * rim_shade * rim + ink[i] * inked
                 })
             };
             out.extend_from_slice(&[
@@ -102,9 +103,21 @@ pub fn rgba_sized(status: Status, size: u32) -> Vec<u8> {
     out
 }
 
-fn in_glyph(glyph: Glyph, x: f32, y: f32) -> bool {
+/// Relative luminance (WCAG) of an sRGB colour, 0 (black) to 1 (white).
+fn luminance(color: [u8; 3]) -> f32 {
+    let [r, g, b] = color.map(|c| {
+        let c = f32::from(c) / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Whether the point (on the 32-unit grid) is in the glyph of an icon `size` px wide.
+fn in_glyph(glyph: Glyph, size: u32, x: f32, y: f32) -> bool {
     match glyph {
         Glyph::Mic => in_mic(x, y),
+        // Small icons get a bigger, bolder sparkle, so its points survive at 16 px.
+        Glyph::Sparkle if size <= 20 => sparkle(x - 16.0, y - 16.0, 12.5) <= 0.9,
         Glyph::Sparkle => sparkle(x - 16.0, y - 16.0, 10.5) <= 0.4,
         Glyph::Alert => {
             let bar = (14.0..=18.0).contains(&x) && {
@@ -200,6 +213,19 @@ mod tests {
         }
         assert!(sparkle(4.0, 4.0, 7.0) > 0.0, "the sides curve in");
         assert!(sparkle(8.0, 0.0, 7.0) > 0.0, "nothing past the tips");
+    }
+
+    #[test]
+    fn dark_discs_keep_their_edge() {
+        assert!((luminance([255; 3]) - 1.0).abs() < 1e-4 && luminance([0; 3]) == 0.0);
+        // The disc's top edge against the row below: shaded alike on the dark error disc,
+        // darkened on the lighter recording disc.
+        let edge_ratio = |status| {
+            let px = rgba(status);
+            f32::from(pixel(&px, SIZE, 16, 0)[0]) / f32::from(pixel(&px, SIZE, 16, 2)[0])
+        };
+        assert!(edge_ratio(Status::Error) > 0.97, "{}", edge_ratio(Status::Error));
+        assert!(edge_ratio(Status::Recording) < 0.9, "{}", edge_ratio(Status::Recording));
     }
 
     #[test]

@@ -72,12 +72,16 @@ pub const FPS: u32 = 30;
 pub const TRANSCRIBING_DELAY: Duration = Duration::from_millis(150);
 
 const BARS: usize = 13;
-/// Bar centres are this far apart, from the first one's (pill coordinates); half-pixel centres
-/// and whole-pixel widths keep them crisp at 1x and 2x.
+/// Bar centres are this far apart, from the first one's (pill coordinates), rounded to whole
+/// physical pixels as are the bars' widths.
 const BAR_PITCH: f32 = 5.0;
 const FIRST_BAR: f32 = 35.5;
 const BAR_HALF_WIDTH: f32 = 1.5;
 const BAR_MIN: f32 = 3.0;
+/// The mark: a dot, a stop square (half its side) or a sparkle (centre to tip).
+const DOT_RADIUS: f32 = 5.5;
+const SQUARE_HALF: f32 = 5.0;
+const SPARKLE_RADIUS: f32 = 7.5;
 const BAR_MAX: f32 = 20.0;
 
 const WHITE: [u8; 3] = [0xf4, 0xf4, 0xf5];
@@ -160,40 +164,38 @@ pub fn level(rms: f32) -> f32 {
 }
 
 /// The phase over time, as the platforms show it: when it changed, how long the indicator has
-/// been visible, and what to draw (a short wait for the text keeps showing the recording).
+/// been visible, and what to draw (a short fresh wait for the text keeps showing the recording).
 pub struct Timeline {
     phase: Phase,
     /// The recording that just ended, drawn while the wait for its text is younger than
     /// [`TRANSCRIBING_DELAY`].
     previous: Option<Phase>,
-    /// The current recording started while an earlier dictation's text was awaited: when it
-    /// ends, that wait shows at once (it is no fresh wait, and the recording may be cancelled).
-    started_waiting: bool,
     since: Instant,
     shown_since: Instant,
 }
 
 impl Timeline {
     pub fn new(now: Instant) -> Self {
-        Self { phase: Phase::Hidden, previous: None, started_waiting: false, since: now, shown_since: now }
+        Self { phase: Phase::Hidden, previous: None, since: now, shown_since: now }
     }
 
     pub fn phase(&self) -> Phase {
         self.phase
     }
 
-    /// Moves to `phase`; returns the phase it replaced, or `None` if nothing changed.
-    pub fn set(&mut self, phase: Phase, now: Instant) -> Option<Phase> {
+    /// Moves to `phase`; returns the phase it replaced, or `None` if nothing changed. A
+    /// `fresh_wait` is for the text of the recording that just ended (rather than of an earlier
+    /// dictation, after a recording was cancelled or overlapped it): until
+    /// [`TRANSCRIBING_DELAY`] has passed, that recording stays on screen, so a quick result
+    /// never flashes the wait.
+    pub fn set(&mut self, phase: Phase, fresh_wait: bool, now: Instant) -> Option<Phase> {
         let was = self.phase;
         if phase == was {
             return None;
         }
-        let recording = |phase| matches!(phase, Phase::Listening(_) | Phase::HandsFree(_));
-        if recording(phase) && !recording(was) {
-            self.started_waiting = was.is_transcribing();
-        }
         if phase.is_transcribing() && !was.is_transcribing() {
-            self.previous = (recording(was) && !self.started_waiting).then_some(was);
+            let recorded = matches!(was, Phase::Listening(_) | Phase::HandsFree(_));
+            self.previous = (recorded && fresh_wait).then_some(was);
         }
         // The next queued dictation's wait (another style) continues the same wait.
         if !(was.is_transcribing() && phase.is_transcribing()) {
@@ -288,30 +290,53 @@ pub fn render(phase: Phase, bars: &[f32], elapsed: Duration, scale: f32) -> (u32
         })
         .collect();
 
-    // The mark sits in the middle of the pill's left cap.
-    let (mark_x, mark_y) = (PAD_X + radius, cy);
+    // The mark sits in the middle of the pill's left cap, its edges on whole physical pixels.
+    let snap = |center: f32, span: f32| {
+        let span = (span * scale).round();
+        (((center * scale) - span / 2.0).round() + span / 2.0) / scale
+    };
+    let mark_span = match look.mark {
+        Mark::Dot => 2.0 * DOT_RADIUS,
+        Mark::Square => 2.0 * SQUARE_HALF,
+        Mark::Sparkle => 2.0 * SPARKLE_RADIUS,
+    };
+    let (mark_x, mark_y) = (snap(PAD_X + radius, mark_span), snap(cy, mark_span));
     let pulse = 0.5 + 0.5 * (t * 4.0).cos();
-    // While waiting, the mark twinkles: its size swings between 85 and 100 % at 1.5 Hz.
-    let twinkle = if look.live { 1.0 } else { 0.925 + 0.075 * (t * 1.5 * std::f32::consts::TAU).cos() };
+    // While waiting, the mark twinkles: its size swings between 70 and 100 % at 1.5 Hz.
+    let twinkle = if look.live { 1.0 } else { 0.85 + 0.15 * (t * 1.5 * std::f32::consts::TAU).cos() };
 
-    let first_bar = PAD_X + FIRST_BAR;
+    // While waiting, low dim bars with one bright crest running through them (and on, off the
+    // ends, before it comes round again): unlike live levels even in a still frame.
+    let crest = (t * 14.0) % (BARS as f32 + 6.0) - 3.0;
+    let crest_at = |i: usize| (-((i as f32 - crest) / 1.4).powi(2)).exp();
     let heights: [f32; BARS] = std::array::from_fn(|i| {
         let level = if look.live {
             bars.get(i).copied().unwrap_or(0.0)
         } else {
-            0.12 + 0.4 * (0.5 + 0.5 * (t * 6.5 - i as f32 * 0.6).sin())
+            let swell = 0.5 + 0.5 * (t * 6.5 - i as f32 * 0.6).sin();
+            0.12 + 0.23 * (0.35 * swell + 0.65 * crest_at(i))
         };
         BAR_MIN + level.clamp(0.0, 1.0) * (BAR_MAX - BAR_MIN)
     });
-    // Each bar covers whole physical pixels at any scale: (centre, half width) in logical px.
-    let bar_width = (2.0 * BAR_HALF_WIDTH * scale).round().max(1.0);
-    let bar_geometry: [(f32, f32); BARS] = std::array::from_fn(|i| {
-        let left = ((first_bar + i as f32 * BAR_PITCH - BAR_HALF_WIDTH) * scale).round();
-        ((left + bar_width / 2.0) / scale, bar_width / 2.0 / scale)
+    let bar_alpha: [f32; BARS] = std::array::from_fn(|i| {
+        if look.live {
+            // Live bars fade towards the oldest (left), so the newest reads as the present.
+            0.5 + 0.5 * (i + 1) as f32 / BARS as f32
+        } else {
+            0.55 + 0.45 * crest_at(i)
+        }
     });
-    // Live bars fade towards the oldest (left), so the newest reads as the present.
-    let bar_alpha: [f32; BARS] =
-        std::array::from_fn(|i| if look.live { 0.5 + 0.5 * (i + 1) as f32 / BARS as f32 } else { 1.0 });
+    // Bars on whole physical pixels at any scale, evenly spaced from the first bar's left edge
+    // (the right padding takes the rounding): width, pitch and the first left edge in physical
+    // px, then each bar's (centre, half width) in logical px.
+    let bar_px = (2.0 * BAR_HALF_WIDTH * scale).round().max(1.0);
+    let pitch_px = (BAR_PITCH * scale).round();
+    let first_left = ((PAD_X + FIRST_BAR - BAR_HALF_WIDTH) * scale).round();
+    let bar_geometry: [(f32, f32); BARS] = std::array::from_fn(|i| {
+        ((first_left + i as f32 * pitch_px + bar_px / 2.0) / scale, bar_px / 2.0 / scale)
+    });
+    // Each bar owns the slot from half a gap before it to half a gap after it.
+    let slots_left = first_left - (pitch_px - bar_px) / 2.0;
 
     for py in 0..height {
         let y = (py as f32 + 0.5) / scale;
@@ -350,7 +375,7 @@ pub fn render(phase: Phase, bars: &[f32], elapsed: Duration, scale: f32) -> (u32
                 if inside > 0.0 {
                     draw_mark(&mut pixel, &look, (x - mark_x, y - mark_y), pulse, twinkle, &cover);
 
-                    let slot = ((x - first_bar + BAR_PITCH / 2.0) / BAR_PITCH).floor();
+                    let slot = ((px as f32 + 0.5 - slots_left) / pitch_px).floor();
                     if slot >= 0.0 && (slot as usize) < BARS && (y - cy).abs() < BAR_MAX / 2.0 + 1.0 {
                         let i = slot as usize;
                         let (bar_x, half_width) = bar_geometry[i];
@@ -389,9 +414,9 @@ fn draw_mark(
     }
     let from_center = (dx * dx + dy * dy).sqrt();
     let distance = match look.mark {
-        Mark::Dot => from_center - 5.5,
-        Mark::Square => rounded_rect(dx, dy, (0.0, 0.0), (5.0, 5.0), 2.0),
-        Mark::Sparkle => twinkle * sparkle(dx / twinkle, dy / twinkle, 7.5) - 0.3,
+        Mark::Dot => from_center - DOT_RADIUS,
+        Mark::Square => rounded_rect(dx, dy, (0.0, 0.0), (SQUARE_HALF, SQUARE_HALF), 2.0),
+        Mark::Sparkle => twinkle * sparkle(dx / twinkle, dy / twinkle, SPARKLE_RADIUS) - 0.3,
     };
     if look.live && distance > 0.0 {
         // Round whatever the mark, gone well inside the reach; softer behind the sparkle,
@@ -539,6 +564,29 @@ mod tests {
     }
 
     #[test]
+    fn bars_are_evenly_spaced_at_any_scale() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let (w, h, pixels) = render(Phase::Listening(Style::Plain), &[1.0; BARS], Duration::ZERO, scale);
+            // Along the middle row, from the first bar on: (start, width) of each bright run.
+            let y = h / 2;
+            let bright = |x: u32| pixels[((y * w + x) * 4) as usize] > 120;
+            let from = ((PAD_X + FIRST_BAR - 3.0) * scale) as u32;
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for x in from..w {
+                match runs.last_mut() {
+                    Some((start, width)) if bright(x) && *start + *width == x => *width += 1,
+                    _ if bright(x) => runs.push((x, 1)),
+                    _ => {}
+                }
+            }
+            assert_eq!(runs.len(), BARS, "at {scale}x: {runs:?}");
+            let pitches: Vec<u32> = runs.windows(2).map(|r| r[1].0 - r[0].0).collect();
+            assert!(pitches.iter().all(|&p| p == pitches[0]), "at {scale}x: {pitches:?}");
+            assert!(runs.iter().all(|r| r.1 == runs[0].1), "at {scale}x: {runs:?}");
+        }
+    }
+
+    #[test]
     fn phases_look_different() {
         for (i, a) in ALL.iter().enumerate() {
             for b in &ALL[i + 1..] {
@@ -589,44 +637,39 @@ mod tests {
     }
 
     #[test]
-    fn short_waits_keep_showing_the_recording() {
+    fn short_fresh_waits_keep_showing_the_recording() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut timeline = Timeline::new(start);
-        assert_eq!(timeline.set(Phase::Listening(Style::Plain), at(0)), Some(Phase::Hidden));
-        assert_eq!(timeline.set(Phase::Listening(Style::Plain), at(10)), None);
+        let mut set = |phase, fresh, ms| timeline.set(phase, fresh, at(ms));
+        assert_eq!(set(Phase::Listening(Style::Plain), false, 0), Some(Phase::Hidden));
+        assert_eq!(set(Phase::Listening(Style::Plain), false, 10), None);
         // A longer hotkey switched the recording to a polished prompt.
-        timeline.set(Phase::Listening(Style::Polish), at(100));
-        timeline.set(Phase::Transcribing(Style::Polish), at(1000));
+        set(Phase::Listening(Style::Polish), false, 100);
+        set(Phase::Transcribing(Style::Polish), true, 1000);
         assert_eq!(timeline.drawn(at(1100)), Phase::Listening(Style::Polish), "no flicker");
         assert_eq!(timeline.drawn(at(1200)), Phase::Transcribing(Style::Polish));
         // The next queued dictation is plain: still the same wait, no step back.
-        timeline.set(Phase::Transcribing(Style::Plain), at(1300));
+        timeline.set(Phase::Transcribing(Style::Plain), false, at(1300));
         assert_eq!(timeline.drawn(at(1310)), Phase::Transcribing(Style::Plain));
         assert_eq!(timeline.shown_for(at(1300)), Duration::from_millis(1300));
-        timeline.set(Phase::Hidden, at(1400));
+        timeline.set(Phase::Hidden, false, at(1400));
         assert_eq!(timeline.drawn(at(1500)), Phase::Hidden);
-        timeline.set(Phase::HandsFree(Style::Plain), at(2000));
+        timeline.set(Phase::HandsFree(Style::Plain), false, at(2000));
         assert_eq!(timeline.shown_for(at(2000)), Duration::ZERO, "restarts when shown again");
     }
 
     #[test]
-    fn a_recording_during_a_wait_never_lingers() {
+    fn an_earlier_dictations_wait_shows_at_once() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut timeline = Timeline::new(start);
-        timeline.set(Phase::Listening(Style::Plain), at(0));
-        timeline.set(Phase::Transcribing(Style::Plain), at(1000));
-        // Dictation B starts while A's text is awaited, then is cancelled (or stopped): A's wait
-        // shows straight away, not the recording that ended.
-        timeline.set(Phase::Listening(Style::Polish), at(2000));
-        timeline.set(Phase::HandsFree(Style::Polish), at(2100));
-        timeline.set(Phase::Transcribing(Style::Plain), at(3000));
+        timeline.set(Phase::Listening(Style::Plain), false, at(0));
+        timeline.set(Phase::Transcribing(Style::Plain), true, at(1000));
+        // Dictation B starts while A's text is awaited and is cancelled: A's wait is no fresh
+        // one, and the cancelled recording must not linger.
+        timeline.set(Phase::HandsFree(Style::Polish), false, at(2000));
+        timeline.set(Phase::Transcribing(Style::Plain), false, at(3000));
         assert_eq!(timeline.drawn(at(3010)), Phase::Transcribing(Style::Plain));
-        // Once nothing is awaited, a new recording gets the no-flicker delay again.
-        timeline.set(Phase::Hidden, at(4000));
-        timeline.set(Phase::Listening(Style::Plain), at(5000));
-        timeline.set(Phase::Transcribing(Style::Plain), at(6000));
-        assert_eq!(timeline.drawn(at(6010)), Phase::Listening(Style::Plain));
     }
 }

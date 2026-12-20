@@ -71,7 +71,9 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
 - **`activity.rs`** — what the tray (icon, tooltip) and the indicator show, from what the app is
   doing (`Activity`: loading, error, the recording and the queue of dictations whose text isn't
   in yet, each with the style its text will really get (`shown`: plain if the polisher is
-  unavailable)). `app.rs`'s `Board` keeps one and shows it.
+  unavailable)), and whether the wait shown is for the recording that just ended (only then
+  does the indicator hold the recording for 150 ms, so a quick result doesn't flash).
+  `app.rs`'s `Board` keeps one and shows it.
 - **`app.rs`** — thread wiring, model download/load, status board → tray, safety nets (missed
   key-up watchdog, max recording length, accidental taps < 250 ms). The controller asks the
   platform for a clipboard snapshot when a dictation that pastes (with `restore_clipboard`)

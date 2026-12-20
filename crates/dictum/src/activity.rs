@@ -28,13 +28,57 @@ pub struct Activity {
     pub hands_free: bool,
     /// Stopped dictations whose text is not inserted yet, in order: the first is the one being
     /// finished (transcribed, polished, inserted).
-    pub pending: VecDeque<Style>,
+    pending: VecDeque<Style>,
+    /// The first pending dictation is the recording that just ended, with nothing before it.
+    fresh: bool,
+}
+
+/// What [`Activity::view`] shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    pub status: Status,
+    pub tooltip: String,
+    pub phase: Phase,
+    /// The wait shown is for the recording that just ended (see `indicator::Timeline::set`).
+    pub fresh_wait: bool,
 }
 
 impl Activity {
+    /// Starting up, with an error to show already, if any.
+    pub fn starting(error: Option<String>) -> Self {
+        Self { loading: Some("starting…".into()), error, ..Default::default() }
+    }
+
+    /// The recording ended and its text is on its way.
+    pub fn stopped(&mut self, style: Style) {
+        self.recording = None;
+        self.hands_free = false;
+        self.pending.push_back(style);
+        self.fresh = self.pending.len() == 1;
+    }
+
+    /// The recording ended without anything to insert (cancelled, too short).
+    pub fn discarded(&mut self) {
+        self.recording = None;
+        self.hands_free = false;
+        self.fresh = false;
+    }
+
+    /// Undoes [`Self::stopped`]: no text will come for that recording after all.
+    pub fn unqueue_last(&mut self) {
+        self.pending.pop_back();
+        self.fresh = false;
+    }
+
+    /// The first pending dictation's text is in (or there was none).
+    pub fn finished(&mut self) {
+        self.pending.pop_front();
+        self.fresh = false;
+    }
+
     /// The tray icon, its tooltip and the indicator's phase. `hotkey` names the hotkeys for the
     /// idle tooltip. A recording outranks waiting for an earlier one's text.
-    pub fn view(&self, hotkey: &str) -> (Status, String, Phase) {
+    pub fn view(&self, hotkey: &str) -> View {
         let phase = match (self.recording, self.pending.front()) {
             (Some(style), _) if self.hands_free => Phase::HandsFree(style),
             (Some(style), _) => Phase::Listening(style),
@@ -42,29 +86,25 @@ impl Activity {
             (None, None) => Phase::Hidden,
         };
         let polished = |style| if style == Style::Polish { " (polished prompt)" } else { "" };
-        let (status, text) = if let Some(error) = &self.error {
+        let by_style = |style, plain, polish| if style == Style::Polish { polish } else { plain };
+        let (status, tooltip) = if let Some(error) = &self.error {
             (Status::Error, format!("Dictum: {error}"))
         } else if let Some(loading) = &self.loading {
             (Status::Loading, format!("Dictum: {loading}"))
         } else {
             match phase {
-                Phase::Listening(style) | Phase::HandsFree(style) => {
-                    let status =
-                        if style == Style::Polish { Status::RecordingPolish } else { Status::Recording };
-                    (status, format!("Dictum: listening{}…", polished(style)))
-                }
-                Phase::Transcribing(style) => {
-                    let status = if style == Style::Polish {
-                        Status::TranscribingPolish
-                    } else {
-                        Status::Transcribing
-                    };
-                    (status, format!("Dictum: transcribing{}…", polished(style)))
-                }
+                Phase::Listening(style) | Phase::HandsFree(style) => (
+                    by_style(style, Status::Recording, Status::RecordingPolish),
+                    format!("Dictum: listening{}…", polished(style)),
+                ),
+                Phase::Transcribing(style) => (
+                    by_style(style, Status::Transcribing, Status::TranscribingPolish),
+                    format!("Dictum: transcribing{}…", polished(style)),
+                ),
                 Phase::Hidden => (Status::Ready, format!("Dictum: hold {hotkey} to dictate")),
             }
         };
-        (status, text, phase)
+        View { status, tooltip, phase, fresh_wait: self.fresh }
     }
 }
 
@@ -73,7 +113,8 @@ mod tests {
     use super::*;
 
     fn view(activity: &Activity) -> (Status, String, Phase) {
-        activity.view("fn")
+        let view = activity.view("fn");
+        (view.status, view.tooltip, view.phase)
     }
 
     #[test]
@@ -86,10 +127,12 @@ mod tests {
 
     #[test]
     fn idle_and_errors() {
-        let mut activity = Activity::default();
-        assert_eq!(view(&activity), (Status::Ready, "Dictum: hold fn to dictate".into(), Phase::Hidden));
-        activity.loading = Some("loading speech model…".into());
-        assert_eq!(view(&activity).0, Status::Loading);
+        assert_eq!(
+            view(&Activity::default()),
+            (Status::Ready, "Dictum: hold fn to dictate".into(), Phase::Hidden)
+        );
+        let mut activity = Activity::starting(None);
+        assert_eq!(view(&activity), (Status::Loading, "Dictum: starting…".into(), Phase::Hidden));
         activity.error = Some("microphone unavailable".into());
         assert_eq!(view(&activity).0, Status::Error, "errors outrank loading");
         // The indicator follows dictations whatever the tray says.
@@ -117,31 +160,55 @@ mod tests {
         activity.hands_free = true;
         assert_eq!(view(&activity).2, Phase::HandsFree(Style::Polish));
         // Released: transcribing, then waiting for Claude, until the text is inserted.
-        activity.recording = None;
-        activity.hands_free = false;
-        activity.pending.push_back(Style::Polish);
+        activity.stopped(Style::Polish);
         assert_eq!(
-            view(&activity),
-            (
-                Status::TranscribingPolish,
-                "Dictum: transcribing (polished prompt)…".into(),
-                Phase::Transcribing(Style::Polish)
-            )
+            activity.view("fn"),
+            View {
+                status: Status::TranscribingPolish,
+                tooltip: "Dictum: transcribing (polished prompt)…".into(),
+                phase: Phase::Transcribing(Style::Polish),
+                fresh_wait: true,
+            }
         );
-        activity.pending.pop_front();
+        activity.finished();
         assert_eq!(view(&activity).2, Phase::Hidden);
     }
 
     #[test]
     fn the_recording_wins_over_earlier_dictations() {
-        let mut activity = Activity::default();
-        activity.pending.extend([Style::Polish, Style::Plain]);
+        let mut activity = Activity { recording: Some(Style::Polish), ..Default::default() };
+        activity.stopped(Style::Polish);
         activity.recording = Some(Style::Plain);
         assert_eq!(view(&activity).0, Status::Recording);
         assert_eq!(view(&activity).2, Phase::Listening(Style::Plain));
-        activity.recording = None;
+        activity.stopped(Style::Plain);
         assert_eq!(view(&activity).2, Phase::Transcribing(Style::Polish), "the one being finished");
-        activity.pending.pop_front();
+        assert!(!activity.view("fn").fresh_wait, "its wait has been going on");
+        activity.finished();
         assert_eq!(view(&activity).2, Phase::Transcribing(Style::Plain));
+        assert!(!activity.view("fn").fresh_wait);
+    }
+
+    #[test]
+    fn only_the_wait_for_the_recording_that_just_ended_is_fresh() {
+        // A waits; B records; B is cancelled: A's wait is no fresh one.
+        let mut activity = Activity { recording: Some(Style::Plain), ..Default::default() };
+        activity.stopped(Style::Plain);
+        assert!(activity.view("fn").fresh_wait);
+        activity.recording = Some(Style::Polish);
+        activity.discarded();
+        assert!(!activity.view("fn").fresh_wait);
+
+        // A's text goes in while B still records; then B stops: B's wait is fresh, so a
+        // quick result doesn't flash it.
+        activity.recording = Some(Style::Polish);
+        activity.finished();
+        activity.stopped(Style::Polish);
+        let view = activity.view("fn");
+        assert_eq!((view.phase, view.fresh_wait), (Phase::Transcribing(Style::Polish), true));
+
+        // Stopping failed after all: nothing is awaited.
+        activity.unqueue_last();
+        assert_eq!(activity.view("fn").phase, Phase::Hidden);
     }
 }

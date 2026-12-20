@@ -74,13 +74,15 @@ fn on_main<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 impl Ui {
-    pub fn set_status(&self, status: Status, tooltip: String, phase: Phase) {
+    /// The menu bar icon and tooltip, and the indicator's phase (see `indicator::Timeline::set`
+    /// for `fresh_wait`).
+    pub fn set_status(&self, status: Status, tooltip: String, phase: Phase, fresh_wait: bool) {
         *self.shared.status.lock().unwrap() = (status, tooltip);
         let indicator = self.shared.indicator;
         main_async(move || {
             refresh_tray();
             if indicator {
-                indicator::set_phase(phase);
+                indicator::set_phase(phase, fresh_wait);
             }
         });
     }

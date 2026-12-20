@@ -40,8 +40,8 @@ impl Board {
     fn update(&self, f: impl FnOnce(&mut Activity)) {
         let mut state = self.state.lock().unwrap();
         f(&mut state);
-        let (status, text, phase) = state.view(&self.hotkey);
-        self.ui.set_status(status, text, phase);
+        let view = state.view(&self.hotkey);
+        self.ui.set_status(view.status, view.tooltip, view.phase, view.fresh_wait);
     }
 }
 
@@ -92,11 +92,7 @@ pub fn run() -> Result<()> {
             Some(polish) => format!("{} (or {polish} for a polished prompt)", bindings.hotkey),
             None => bindings.hotkey.to_string(),
         },
-        state: Mutex::new(Activity {
-            loading: Some("starting…".into()),
-            error: config_error.or(polish_error),
-            ..Default::default()
-        }),
+        state: Mutex::new(Activity::starting(config_error.or(polish_error))),
     });
     board.update(|_| {});
 
@@ -183,9 +179,7 @@ pub fn run() -> Result<()> {
                     }
                 }
                 // Covers the wait for the rewrite too: the indicator stays violet until now.
-                board.update(|s| {
-                    s.pending.pop_front();
-                });
+                board.update(Activity::finished);
             }
         });
     }
@@ -507,21 +501,20 @@ impl Controller {
         let kind = if self.style == Style::Polish { " for a polished prompt" } else { "" };
         self.mode = Mode::Idle;
         self.warm_at = None;
-        // Every successful stop queues exactly one result for the output thread, which may take
-        // it at once: count it as pending before the worker can hear of it.
+        // Every successful stop sends the worker exactly one `Finish`, and the output thread
+        // takes the pending entry off when that result is done. A short dictation can come back
+        // before `dictation.stop` even returns, so the entry goes in first: added afterwards it
+        // could be taken off before it was there, leaving the indicator waiting for ever. A
+        // failed stop sends nothing, so its entry comes off again; it is still the last one, as
+        // only this thread adds entries.
         let shown = self.shown_style();
         self.board.update(|s| {
-            s.recording = None;
-            s.hands_free = false;
             s.error = None;
-            s.pending.push_back(shown);
+            s.stopped(shown);
         });
         let stopped = self.dictation.stop(released);
         if stopped.is_err() {
-            // Nothing was queued, and only this thread adds to the back.
-            self.board.update(|s| {
-                s.pending.pop_back();
-            });
+            self.board.update(Activity::unqueue_last);
         }
         match stopped {
             Ok(Stopped::Pending(session)) => {
@@ -553,10 +546,7 @@ impl Controller {
         self.discard_snapshot();
         self.mode = Mode::Idle;
         self.warm_at = None;
-        self.board.update(|s| {
-            s.recording = None;
-            s.hands_free = false;
-        });
+        self.board.update(Activity::discarded);
     }
 
     /// The current recording won't paste: drop its clipboard snapshot.

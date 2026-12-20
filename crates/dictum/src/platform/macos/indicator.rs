@@ -76,11 +76,11 @@ pub fn create(mtm: MainThreadMarker, meter: Arc<Mutex<Meter>>) -> Result<()> {
     Ok(())
 }
 
-pub fn set_phase(phase: Phase) {
+pub fn set_phase(phase: Phase, fresh_wait: bool) {
     let Some(was) = INDICATOR.with(|i| {
         let mut i = i.borrow_mut();
         let ind = i.as_mut()?;
-        let was = ind.timeline.set(phase, Instant::now())?;
+        let was = ind.timeline.set(phase, fresh_wait, Instant::now())?;
         if was == Phase::Hidden {
             ind.meter.lock().unwrap().reset();
             ind.scale = place(&ind.panel);
