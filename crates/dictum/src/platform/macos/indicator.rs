@@ -22,7 +22,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-use crate::indicator::{self, FPS, HEIGHT, Meter, Phase, TRANSCRIBING_DELAY, WIDTH};
+use crate::indicator::{self, FPS, HEIGHT, Meter, PAD_BOTTOM, Phase, Timeline, WIDTH};
 
 /// Gap between the indicator and the bottom of the visible area (above the Dock), points.
 const MARGIN: f64 = 20.0;
@@ -31,11 +31,7 @@ struct Indicator {
     panel: Retained<NSPanel>,
     view: Retained<NSImageView>,
     meter: Arc<Mutex<Meter>>,
-    phase: Phase,
-    /// What was shown before transcription started; kept briefly so fast results don't flicker.
-    previous: Phase,
-    phase_since: Instant,
-    shown_since: Instant,
+    timeline: Timeline,
     scale: f32,
 }
 
@@ -74,16 +70,8 @@ pub fn create(mtm: MainThreadMarker, meter: Arc<Mutex<Meter>>) -> Result<()> {
     view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
     panel.setContentView(Some(&view));
     INDICATOR.with(|i| {
-        *i.borrow_mut() = Some(Indicator {
-            panel,
-            view,
-            meter,
-            phase: Phase::Hidden,
-            previous: Phase::Listening,
-            phase_since: Instant::now(),
-            shown_since: Instant::now(),
-            scale: 2.0,
-        })
+        *i.borrow_mut() =
+            Some(Indicator { panel, view, meter, timeline: Timeline::new(Instant::now()), scale: 2.0 })
     });
     Ok(())
 }
@@ -92,17 +80,8 @@ pub fn set_phase(phase: Phase) {
     let Some(was) = INDICATOR.with(|i| {
         let mut i = i.borrow_mut();
         let ind = i.as_mut()?;
-        let was = ind.phase;
-        if phase == was {
-            return None;
-        }
-        if was != Phase::Transcribing && was != Phase::Hidden {
-            ind.previous = was;
-        }
-        ind.phase = phase;
-        ind.phase_since = Instant::now();
+        let was = ind.timeline.set(phase, Instant::now())?;
         if was == Phase::Hidden {
-            ind.shown_since = Instant::now();
             ind.meter.lock().unwrap().reset();
             ind.scale = place(&ind.panel);
         }
@@ -135,7 +114,8 @@ fn place(panel: &NSPanel) -> f32 {
     let Some(screen) = NSScreen::mainScreen(mtm) else { return 2.0 };
     let area = screen.visibleFrame();
     let x = area.origin.x + (area.size.width - f64::from(WIDTH)) / 2.0;
-    let y = area.origin.y + MARGIN;
+    // The frame reaches below the pill for its shadow.
+    let y = area.origin.y + MARGIN - f64::from(PAD_BOTTOM);
     panel.setFrameOrigin(NSPoint::new(x.round(), y.round()));
     screen.backingScaleFactor() as f32
 }
@@ -155,20 +135,17 @@ fn draw() {
     INDICATOR.with(|i| {
         let i = i.borrow();
         let Some(ind) = i.as_ref() else { return };
-        if ind.phase == Phase::Hidden {
+        let now = Instant::now();
+        let phase = ind.timeline.drawn(now);
+        if phase == Phase::Hidden {
             return;
         }
-        let phase = if ind.phase == Phase::Transcribing && ind.phase_since.elapsed() < TRANSCRIBING_DELAY {
-            ind.previous
-        } else {
-            ind.phase
-        };
         let bars = {
             let mut meter = ind.meter.lock().unwrap();
             meter.tick();
             meter.bars()
         };
-        let (width, height, pixels) = indicator::render(phase, &bars, ind.shown_since.elapsed(), ind.scale);
+        let (width, height, pixels) = indicator::render(phase, &bars, ind.timeline.shown_for(now), ind.scale);
         match image(width, height, &pixels) {
             Ok(image) => ind.view.setImage(Some(&image)),
             Err(e) => log::warn!("{e:#}"),

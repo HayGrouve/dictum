@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::wide;
-use crate::indicator::{self, FPS, Meter, Phase, TRANSCRIBING_DELAY};
+use crate::indicator::{self, FPS, Meter, PAD_BOTTOM, Phase, Timeline};
 
 /// Posted with the new phase in `wparam`.
 pub const WM_PHASE: u32 = WM_APP + 20;
@@ -84,11 +84,7 @@ impl Drop for Surface {
 struct Indicator {
     hwnd: HWND,
     meter: Arc<Mutex<Meter>>,
-    phase: Phase,
-    /// What was shown before transcription started; kept briefly so fast results don't flicker.
-    previous: Phase,
-    phase_since: Instant,
-    shown_since: Instant,
+    timeline: Timeline,
     /// Bottom-centre anchor on the chosen monitor (physical px) and its scale.
     anchor: (i32, i32),
     scale: f32,
@@ -133,10 +129,7 @@ pub fn create(meter: Arc<Mutex<Meter>>) -> Result<HWND> {
         *i.borrow_mut() = Some(Indicator {
             hwnd,
             meter,
-            phase: Phase::Hidden,
-            previous: Phase::Listening,
-            phase_since: Instant::now(),
-            shown_since: Instant::now(),
+            timeline: Timeline::new(Instant::now()),
             anchor: (0, 0),
             scale: 1.0,
             surface: None,
@@ -146,21 +139,11 @@ pub fn create(meter: Arc<Mutex<Meter>>) -> Result<HWND> {
 }
 
 pub fn phase_to_wparam(phase: Phase) -> WPARAM {
-    match phase {
-        Phase::Hidden => 0,
-        Phase::Listening => 1,
-        Phase::HandsFree => 2,
-        Phase::Transcribing => 3,
-    }
+    phase.code()
 }
 
 fn phase_from_wparam(wparam: WPARAM) -> Phase {
-    match wparam {
-        1 => Phase::Listening,
-        2 => Phase::HandsFree,
-        3 => Phase::Transcribing,
-        _ => Phase::Hidden,
-    }
+    Phase::from_code(wparam)
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -183,17 +166,8 @@ fn set_phase(phase: Phase) {
     let Some((hwnd, was)) = INDICATOR.with(|i| {
         let mut i = i.borrow_mut();
         let ind = i.as_mut()?;
-        let was = ind.phase;
-        if phase == was {
-            return None;
-        }
-        if was != Phase::Transcribing && was != Phase::Hidden {
-            ind.previous = was;
-        }
-        ind.phase = phase;
-        ind.phase_since = Instant::now();
+        let was = ind.timeline.set(phase, Instant::now())?;
         if was == Phase::Hidden {
-            ind.shown_since = Instant::now();
             ind.meter.lock().unwrap().reset();
             (ind.anchor, ind.scale) = placement();
         }
@@ -231,7 +205,8 @@ fn placement() -> ((i32, i32), f32) {
         let scale = dpi_x.max(96) as f32 / 96.0;
         let work = info.rcWork;
         let x = (work.left + work.right) / 2;
-        let y = work.bottom - (MARGIN * scale).round() as i32;
+        // The frame reaches below the pill for its shadow.
+        let y = work.bottom - ((MARGIN - PAD_BOTTOM) * scale).round() as i32;
         ((x, y), scale)
     }
 }
@@ -240,14 +215,11 @@ fn draw() {
     let Some((hwnd, frame, anchor, mut surface)) = INDICATOR.with(|i| {
         let mut i = i.borrow_mut();
         let ind = i.as_mut()?;
-        if ind.phase == Phase::Hidden {
+        let now = Instant::now();
+        let phase = ind.timeline.drawn(now);
+        if phase == Phase::Hidden {
             return None;
         }
-        let phase = if ind.phase == Phase::Transcribing && ind.phase_since.elapsed() < TRANSCRIBING_DELAY {
-            ind.previous
-        } else {
-            ind.phase
-        };
         let bars = {
             let mut meter = ind.meter.lock().unwrap();
             meter.tick();
@@ -255,7 +227,7 @@ fn draw() {
         };
         Some((
             ind.hwnd,
-            indicator::render(phase, &bars, ind.shown_since.elapsed(), ind.scale),
+            indicator::render(phase, &bars, ind.timeline.shown_for(now), ind.scale),
             ind.anchor,
             ind.surface.take(),
         ))
@@ -269,7 +241,7 @@ fn draw() {
     }
     INDICATOR.with(|i| {
         if let Some(ind) = i.borrow_mut().as_mut()
-            && ind.phase != Phase::Hidden
+            && ind.timeline.phase() != Phase::Hidden
         {
             ind.surface = surface;
         }

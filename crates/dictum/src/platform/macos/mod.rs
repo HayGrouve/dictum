@@ -393,15 +393,14 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
     ])
     .context("failed to build the menu")?;
 
-    let icons: Vec<(Status, Icon)> =
-        [Status::Loading, Status::Ready, Status::Recording, Status::Transcribing, Status::Error]
-            .into_iter()
-            .filter_map(|s| {
-                Icon::from_rgba(crate::icons::rgba(s), crate::icons::SIZE, crate::icons::SIZE)
-                    .ok()
-                    .map(|i| (s, i))
-            })
-            .collect();
+    let icons: Vec<(Status, Icon)> = Status::ALL
+        .into_iter()
+        .filter_map(|s| {
+            Icon::from_rgba(crate::icons::rgba(s), crate::icons::SIZE, crate::icons::SIZE)
+                .ok()
+                .map(|i| (s, i))
+        })
+        .collect();
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Dictum")

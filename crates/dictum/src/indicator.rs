@@ -1,45 +1,109 @@
 //! The on-screen dictation indicator: a small pill with live level bars while listening, drawn
 //! in software (anti-aliased with signed distance fields) so every platform shows the same thing.
+//!
+//! Plain dictation is red (a dot; a stop square hands-free) with white bars, and waits for its
+//! text in amber. A polished prompt is violet throughout, with a sparkle for the dot.
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// What the indicator shows.
+use crate::hotkey::Style;
+use crate::icons::sparkle;
+use crate::ui::{AMBER, RED, VIOLET};
+
+/// What the indicator shows; the style says whether the text will be polished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Hidden,
-    /// Hotkey held: a red dot.
-    Listening,
-    /// Locked hands-free: a red stop square (press the hotkey to finish).
-    HandsFree,
-    /// Waiting for the text: amber, with a travelling wave.
-    Transcribing,
+    /// Hotkey held: a pulsing dot (a sparkle when polishing) and live level bars.
+    Listening(Style),
+    /// Locked hands-free: a stop square (press the hotkey to finish) and live level bars.
+    HandsFree(Style),
+    /// Waiting for the text (and its rewrite): a travelling wave.
+    Transcribing(Style),
 }
 
-/// Size in logical pixels (96 DPI); multiply by the display scale.
-pub const WIDTH: f32 = 112.0;
-pub const HEIGHT: f32 = 34.0;
+impl Phase {
+    pub fn is_shown(self) -> bool {
+        self != Self::Hidden
+    }
+
+    fn is_transcribing(self) -> bool {
+        matches!(self, Self::Transcribing(_))
+    }
+
+    /// A small number standing for the phase (Windows sends it as a message parameter).
+    pub fn code(self) -> usize {
+        let (kind, style) = match self {
+            Self::Hidden => return 0,
+            Self::Listening(style) => (1, style),
+            Self::HandsFree(style) => (2, style),
+            Self::Transcribing(style) => (3, style),
+        };
+        kind | if style == Style::Polish { 4 } else { 0 }
+    }
+
+    /// The phase [`Self::code`] stands for; `Hidden` for anything else.
+    pub fn from_code(code: usize) -> Self {
+        let style = if code & 4 != 0 { Style::Polish } else { Style::Plain };
+        match code {
+            1 | 5 => Self::Listening(style),
+            2 | 6 => Self::HandsFree(style),
+            3 | 7 => Self::Transcribing(style),
+            _ => Self::Hidden,
+        }
+    }
+}
+
+/// The pill in logical pixels (96 DPI); multiply by the display scale.
+const PILL_WIDTH: f32 = 108.0;
+const PILL_HEIGHT: f32 = 34.0;
+/// Room around the pill for its shadow.
+const PAD_X: f32 = 8.0;
+const PAD_TOP: f32 = 6.0;
+/// Shadow below the pill: platforms lower the frame by this much so the pill keeps its margin.
+pub const PAD_BOTTOM: f32 = 12.0;
+/// Size of a frame (the pill and its shadow) in logical pixels.
+pub const WIDTH: f32 = PILL_WIDTH + 2.0 * PAD_X;
+pub const HEIGHT: f32 = PAD_TOP + PILL_HEIGHT + PAD_BOTTOM;
 /// Frames per second while visible.
 pub const FPS: u32 = 30;
-/// Transcription that finishes sooner than this never shows the amber state (no flicker).
+/// Transcription that finishes sooner than this never shows the waiting state (no flicker).
 pub const TRANSCRIBING_DELAY: Duration = Duration::from_millis(150);
 
 const BARS: usize = 13;
-const RED: [f32; 3] = [0xe5 as f32, 0x48 as f32, 0x4d as f32];
-const AMBER: [f32; 3] = [0xf5 as f32, 0x9e as f32, 0x0b as f32];
-const WHITE: [f32; 3] = [0xf4 as f32, 0xf4 as f32, 0xf5 as f32];
-const BACKGROUND: [f32; 3] = [0x1c as f32, 0x1c as f32, 0x1f as f32];
-const BORDER: [f32; 3] = [0x52 as f32, 0x52 as f32, 0x5b as f32];
+/// Bar centres are this far apart, from the first one's (pill coordinates); half-pixel centres
+/// and whole-pixel widths keep them crisp at 1x and 2x.
+const BAR_PITCH: f32 = 5.0;
+const FIRST_BAR: f32 = 35.5;
+const BAR_HALF_WIDTH: f32 = 1.5;
+const BAR_MIN: f32 = 3.0;
+const BAR_MAX: f32 = 20.0;
 
-/// Recent loudness for the bars: the loudest chunk of each frame, newest last.
+const WHITE: [u8; 3] = [0xf4, 0xf4, 0xf5];
+const BLACK: [u8; 3] = [0, 0, 0];
+/// The pill's fill and 1-pixel rim, lit from above: lighter at the top, darker at the bottom.
+const FILL_TOP: [u8; 3] = [0x27, 0x27, 0x2b];
+const FILL_BOTTOM: [u8; 3] = [0x18, 0x18, 0x1b];
+const RIM_TOP: [u8; 3] = [0x5e, 0x5e, 0x68];
+const RIM_BOTTOM: [u8; 3] = [0x33, 0x33, 0x39];
+
+/// Recent loudness for the bars, newest last: an envelope that follows the loudest chunk of
+/// each frame quickly up and eases back down, so the bars move smoothly instead of flickering.
 pub struct Meter {
     peak: f32,
+    envelope: f32,
     history: VecDeque<f32>,
 }
 
+/// Share of a rise the envelope follows in one frame.
+const ATTACK: f32 = 0.8;
+/// Share of the level the envelope keeps per frame when it gets quieter (halves in ~2 frames).
+const RELEASE: f32 = 0.7;
+
 impl Default for Meter {
     fn default() -> Self {
-        Self { peak: 0.0, history: std::iter::repeat_n(0.0, BARS).collect() }
+        Self { peak: 0.0, envelope: 0.0, history: std::iter::repeat_n(0.0, BARS).collect() }
     }
 }
 
@@ -53,10 +117,16 @@ impl Meter {
         self.peak = self.peak.max(level(rms));
     }
 
-    /// Advances one frame: the loudest level since the last one becomes the newest bar.
+    /// Advances one frame: the envelope moves towards the loudest level since the last frame
+    /// and becomes the newest bar.
     pub fn tick(&mut self) {
+        self.envelope = if self.peak > self.envelope {
+            self.envelope + (self.peak - self.envelope) * ATTACK
+        } else {
+            self.peak.max(self.envelope * RELEASE)
+        };
         self.history.pop_front();
-        self.history.push_back(self.peak);
+        self.history.push_back(self.envelope);
         self.peak = 0.0;
     }
 
@@ -75,66 +145,191 @@ pub fn level(rms: f32) -> f32 {
     ((db + 55.0) / 40.0).clamp(0.0, 1.0)
 }
 
-/// One frame as premultiplied BGRA, top-down rows (what Windows layered windows take).
-/// `scale` is the display scale (DPI / 96); `elapsed` drives the animations.
+/// The phase over time, as the platforms show it: when it changed, how long the indicator has
+/// been visible, and what to draw (a short wait for the text keeps showing the recording).
+pub struct Timeline {
+    phase: Phase,
+    /// The last recording phase, drawn while a wait is younger than [`TRANSCRIBING_DELAY`].
+    previous: Phase,
+    since: Instant,
+    shown_since: Instant,
+}
+
+impl Timeline {
+    pub fn new(now: Instant) -> Self {
+        Self { phase: Phase::Hidden, previous: Phase::Listening(Style::Plain), since: now, shown_since: now }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// Moves to `phase`; returns the phase it replaced, or `None` if nothing changed.
+    pub fn set(&mut self, phase: Phase, now: Instant) -> Option<Phase> {
+        let was = self.phase;
+        if phase == was {
+            return None;
+        }
+        if matches!(was, Phase::Listening(_) | Phase::HandsFree(_)) {
+            self.previous = was;
+        }
+        // The next queued dictation's wait (another style) continues the same wait.
+        if !(was.is_transcribing() && phase.is_transcribing()) {
+            self.since = now;
+        }
+        if !was.is_shown() {
+            self.shown_since = now;
+        }
+        self.phase = phase;
+        Some(was)
+    }
+
+    /// What to draw at `now`.
+    pub fn drawn(&self, now: Instant) -> Phase {
+        if self.phase.is_transcribing() && now.saturating_duration_since(self.since) < TRANSCRIBING_DELAY {
+            self.previous
+        } else {
+            self.phase
+        }
+    }
+
+    /// How long the indicator has been visible (drives the animations).
+    pub fn shown_for(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.shown_since)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    Dot,
+    Square,
+    Sparkle,
+}
+
+/// How a phase is drawn.
+struct Look {
+    accent: [f32; 3],
+    bars: [f32; 3],
+    mark: Mark,
+    /// The microphone is live: level bars and a breathing glow around the mark.
+    live: bool,
+}
+
+impl Look {
+    fn of(phase: Phase) -> Option<Self> {
+        let (style, mark, live) = match phase {
+            Phase::Hidden => return None,
+            Phase::Listening(style) => (style, Mark::Dot, true),
+            Phase::HandsFree(style) => (style, Mark::Square, true),
+            Phase::Transcribing(style) => (style, Mark::Dot, false),
+        };
+        Some(match style {
+            Style::Plain if live => Self { accent: rgb(RED), bars: rgb(WHITE), mark, live },
+            Style::Plain => Self { accent: rgb(AMBER), bars: rgb(AMBER), mark, live },
+            Style::Polish => Self {
+                accent: rgb(VIOLET),
+                bars: rgb(VIOLET),
+                mark: if mark == Mark::Dot { Mark::Sparkle } else { mark },
+                live,
+            },
+        })
+    }
+}
+
+/// One frame as premultiplied BGRA, top-down rows (what Windows layered windows take): the pill
+/// with its shadow, [`WIDTH`] x [`HEIGHT`] logical pixels. `scale` is the display scale (DPI / 96);
+/// `elapsed` drives the animations.
 pub fn render(phase: Phase, bars: &[f32], elapsed: Duration, scale: f32) -> (u32, u32, Vec<u8>) {
     let width = (WIDTH * scale).round() as u32;
     let height = (HEIGHT * scale).round() as u32;
+    let mut out = vec![0; (width * height * 4) as usize];
+    let Some(look) = Look::of(phase) else { return (width, height, out) };
     let t = elapsed.as_secs_f32();
-    let (cy, radius) = (HEIGHT / 2.0, HEIGHT / 2.0);
-    let accent = if phase == Phase::Transcribing { AMBER } else { RED };
-    // A slow pulse on the dot while listening.
-    let dot_alpha = if phase == Phase::Listening { 0.8 + 0.2 * (t * 4.0).cos() } else { 1.0 };
 
-    let bars_left = 30.0;
-    let bars_right = WIDTH - 13.0;
-    let pitch = (bars_right - bars_left) / BARS as f32;
-    let bar_half_width = 1.4;
-    let max_bar = HEIGHT - 14.0;
-    let heights: Vec<f32> = (0..BARS)
-        .map(|i| {
-            let level = if phase == Phase::Transcribing {
-                0.15 + 0.3 * (0.5 + 0.5 * (t * 7.0 - i as f32 * 0.7).sin())
-            } else {
-                bars.get(i).copied().unwrap_or(0.0)
-            };
-            3.0 + level.clamp(0.0, 1.0) * (max_bar - 3.0)
+    let radius = PILL_HEIGHT / 2.0;
+    let (cx, cy) = (PAD_X + PILL_WIDTH / 2.0, PAD_TOP + radius);
+    let half_length = PILL_WIDTH / 2.0 - radius;
+    // Distance to the pill (a capsule) moved down by `dy`, from a column's squared horizontal
+    // distance to its straight part; negative inside.
+    let capsule = |dx2: f32, y: f32, dy: f32| {
+        let dy = y - cy - dy;
+        (dx2 + dy * dy).sqrt() - radius
+    };
+    let columns: Vec<f32> = (0..width)
+        .map(|px| {
+            let x = (px as f32 + 0.5) / scale;
+            ((x - cx).abs() - half_length).max(0.0).powi(2)
         })
         .collect();
-    let bar_color = if phase == Phase::Transcribing { AMBER } else { WHITE };
 
-    let mut out = Vec::with_capacity((width * height * 4) as usize);
+    // The mark sits in the middle of the pill's left cap.
+    let (mark_x, mark_y) = (PAD_X + radius, cy);
+    let pulse = 0.5 + 0.5 * (t * 4.0).cos();
+
+    let first_bar = PAD_X + FIRST_BAR;
+    let heights: [f32; BARS] = std::array::from_fn(|i| {
+        let level = if look.live {
+            bars.get(i).copied().unwrap_or(0.0)
+        } else {
+            0.12 + 0.4 * (0.5 + 0.5 * (t * 6.5 - i as f32 * 0.6).sin())
+        };
+        BAR_MIN + level.clamp(0.0, 1.0) * (BAR_MAX - BAR_MIN)
+    });
+    // Live bars fade towards the oldest (left), so the newest reads as the present.
+    let bar_alpha: [f32; BARS] =
+        std::array::from_fn(|i| if look.live { 0.5 + 0.5 * (i + 1) as f32 / BARS as f32 } else { 1.0 });
+
     for py in 0..height {
+        let y = (py as f32 + 0.5) / scale;
+        let shade = ((y - PAD_TOP) / PILL_HEIGHT).clamp(0.0, 1.0);
+        let (fill, rim) =
+            (mix(rgb(FILL_TOP), rgb(FILL_BOTTOM), shade), mix(rgb(RIM_TOP), rgb(RIM_BOTTOM), shade));
         for px in 0..width {
             // Pixel centre in logical units; coverage from the distance in physical pixels.
-            let (x, y) = ((px as f32 + 0.5) / scale, (py as f32 + 0.5) / scale);
+            let x = (px as f32 + 0.5) / scale;
             let cover = |distance: f32| (0.5 - distance * scale).clamp(0.0, 1.0);
             let mut pixel = [0.0f32; 4];
 
-            let center = (WIDTH / 2.0, cy);
-            let outer = rounded_rect(x, y, center, (WIDTH / 2.0, HEIGHT / 2.0), radius);
-            over(&mut pixel, BORDER, 0.9 * cover(outer));
-            let inner = rounded_rect(x, y, center, (WIDTH / 2.0 - 1.0, HEIGHT / 2.0 - 1.0), radius - 1.0);
-            over(&mut pixel, BACKGROUND, 0.96 * cover(inner));
+            let dx2 = columns[px as usize];
+            let pill = capsule(dx2, y, 0.0);
+            if pill >= SHADOW_REACH {
+                continue; // transparent
+            }
+            if pill > -1.0 {
+                // A soft shadow below and a tighter one at the edge, so the pill floats.
+                let soft = |d: f32, blur: f32| {
+                    let t = ((d + 0.25 * blur) / blur).clamp(0.0, 1.0);
+                    (1.0 - t) * (1.0 - t)
+                };
+                let shadow = 0.32 * soft(capsule(dx2, y, 3.0), 9.0) + 0.2 * soft(capsule(dx2, y, 1.0), 2.0);
+                over(&mut pixel, BLACK_F, shadow.min(1.0));
+            }
+            if pill < 0.5 {
+                // One pixel in: the fill (the capsule inset by 1 is 1 nearer).
+                let inside = cover(pill + 1.0);
+                if inside >= 1.0 {
+                    pixel = [fill[0], fill[1], fill[2], 1.0];
+                } else {
+                    over(&mut pixel, rim, cover(pill));
+                    over(&mut pixel, fill, inside);
+                }
+                if inside > 0.0 {
+                    draw_mark(&mut pixel, &look, (x - mark_x, y - mark_y), pulse, &cover);
 
-            let mark = if phase == Phase::HandsFree {
-                rounded_rect(x, y, (17.0, cy), (4.5, 4.5), 1.5)
-            } else {
-                ((x - 17.0).powi(2) + (y - cy).powi(2)).sqrt() - 5.0
-            };
-            over(&mut pixel, accent, dot_alpha * cover(mark));
-
-            let slot = ((x - bars_left) / pitch).floor();
-            if slot >= 0.0 && (slot as usize) < BARS {
-                let i = slot as usize;
-                let bar_x = bars_left + (i as f32 + 0.5) * pitch;
-                let half_height = heights[i] / 2.0;
-                let bar = rounded_rect(x, y, (bar_x, cy), (bar_half_width, half_height), bar_half_width);
-                over(&mut pixel, bar_color, 0.95 * cover(bar));
+                    let slot = ((x - first_bar + BAR_PITCH / 2.0) / BAR_PITCH).floor();
+                    if slot >= 0.0 && (slot as usize) < BARS && (y - cy).abs() < BAR_MAX / 2.0 + 1.0 {
+                        let i = slot as usize;
+                        let bar_x = first_bar + i as f32 * BAR_PITCH;
+                        let half = (BAR_HALF_WIDTH, heights[i] / 2.0);
+                        let bar = rounded_rect(x, y, (bar_x, cy), half, BAR_HALF_WIDTH);
+                        over(&mut pixel, look.bars, bar_alpha[i] * cover(bar));
+                    }
+                }
             }
 
             let [r, g, b, a] = pixel;
-            out.extend_from_slice(&[
+            let at = ((py * width + px) * 4) as usize;
+            out[at..at + 4].copy_from_slice(&[
                 b.round() as u8,
                 g.round() as u8,
                 r.round() as u8,
@@ -143,6 +338,36 @@ pub fn render(phase: Phase, bars: &[f32], elapsed: Duration, scale: f32) -> (u32
         }
     }
     (width, height, out)
+}
+
+const BLACK_F: [f32; 3] = rgb(BLACK);
+/// The shadow is gone this far from the pill.
+const SHADOW_REACH: f32 = 10.0;
+
+/// The mark at `(dx, dy)` from its centre, with a breathing glow while the microphone is live.
+fn draw_mark(
+    pixel: &mut [f32; 4],
+    look: &Look,
+    (dx, dy): (f32, f32),
+    pulse: f32,
+    cover: &impl Fn(f32) -> f32,
+) {
+    const REACH: f32 = 13.0;
+    if dx.abs() > REACH || dy.abs() > REACH {
+        return;
+    }
+    let from_center = (dx * dx + dy * dy).sqrt();
+    let distance = match look.mark {
+        Mark::Dot => from_center - 5.5,
+        Mark::Square => rounded_rect(dx, dy, (0.0, 0.0), (5.0, 5.0), 2.0),
+        Mark::Sparkle => sparkle(dx, dy, 7.5) - 0.3,
+    };
+    if look.live && distance > 0.0 {
+        // Round whatever the mark, gone well inside the reach.
+        let fade = (1.0 - (from_center - 5.0) / 7.0).clamp(0.0, 1.0);
+        over(pixel, look.accent, (0.1 + 0.22 * pulse) * fade * fade);
+    }
+    over(pixel, look.accent, cover(distance));
 }
 
 /// Signed distance from (x, y) to a rounded rectangle; negative inside.
@@ -163,12 +388,45 @@ fn over(pixel: &mut [f32; 4], color: [f32; 3], alpha: f32) {
     pixel[3] = alpha + pixel[3] * (1.0 - alpha);
 }
 
+const fn rgb([r, g, b]: [u8; 3]) -> [f32; 3] {
+    [r as f32, g as f32, b as f32]
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t)
+}
+
+/// A phase by style (`Phase::Listening` and the like), for tests and previews.
+#[cfg(test)]
+type PhaseOf = fn(Style) -> Phase;
+
+#[cfg(test)]
+mod preview;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn alpha_at(frame: &(u32, u32, Vec<u8>), x: u32, y: u32) -> u8 {
+    const ALL: [Phase; 7] = [
+        Phase::Hidden,
+        Phase::Listening(Style::Plain),
+        Phase::Listening(Style::Polish),
+        Phase::HandsFree(Style::Plain),
+        Phase::HandsFree(Style::Polish),
+        Phase::Transcribing(Style::Plain),
+        Phase::Transcribing(Style::Polish),
+    ];
+    const SHOWN: [(PhaseOf, &str); 3] =
+        [(Phase::Listening, "listening"), (Phase::HandsFree, "hands-free"), (Phase::Transcribing, "waiting")];
+
+    type Frame = (u32, u32, Vec<u8>);
+
+    fn alpha_at(frame: &Frame, x: u32, y: u32) -> u8 {
         frame.2[((y * frame.0 + x) * 4 + 3) as usize]
+    }
+
+    fn frame(phase: Phase) -> Frame {
+        render(phase, &[0.3; BARS], Duration::from_millis(500), 1.0)
     }
 
     #[test]
@@ -187,20 +445,44 @@ mod tests {
         let bars = meter.bars();
         assert_eq!(bars.len(), BARS);
         assert_eq!(bars[BARS - 2], 0.0);
-        assert!((bars[BARS - 1] - level(0.1)).abs() < 1e-4, "loudest chunk of the frame");
+        let loud = level(0.1);
+        assert!((bars[BARS - 1] - loud * ATTACK).abs() < 1e-4, "follows the loudest chunk of the frame");
         meter.tick();
-        assert_eq!(*meter.bars().last().unwrap(), 0.0);
+        let after = *meter.bars().last().unwrap();
+        assert!(after > 0.0 && after < loud * ATTACK, "eases down instead of dropping: {after}");
+        for _ in 0..30 {
+            meter.tick();
+        }
+        assert!(*meter.bars().last().unwrap() < 0.01, "silent again within a second");
+    }
+
+    #[test]
+    fn meter_smooths_flicker() {
+        // Alternating loud and quiet frames: the bars swing far less than the input.
+        let mut meter = Meter::default();
+        for frame in 0..40 {
+            meter.feed(&[if frame % 2 == 0 { 0.1 } else { 0.0 }; 480]);
+            meter.tick();
+        }
+        let bars = meter.bars();
+        let swing = bars.windows(2).map(|w| (w[0] - w[1]).abs()).fold(0.0, f32::max);
+        assert!(swing < 0.5 * level(0.1), "swing {swing}");
     }
 
     #[test]
     fn frames_scale_and_have_rounded_corners() {
-        for scale in [1.0, 1.5, 2.0] {
-            let frame = render(Phase::Listening, &[0.5; BARS], Duration::ZERO, scale);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let frame = render(Phase::Listening(Style::Plain), &[0.5; BARS], Duration::ZERO, scale);
             let (w, h, pixels) = &frame;
             assert_eq!((*w, *h), ((WIDTH * scale).round() as u32, (HEIGHT * scale).round() as u32));
             assert_eq!(pixels.len() as u32, w * h * 4);
             assert_eq!(alpha_at(&frame, 0, 0), 0, "corner is transparent");
-            assert!(alpha_at(&frame, w / 2, h / 2) > 240, "body is opaque");
+            let pill_corner = (((PAD_X + 1.0) * scale) as u32, ((PAD_TOP + 1.0) * scale) as u32);
+            assert!(alpha_at(&frame, pill_corner.0, pill_corner.1) < 40, "pill corner is round");
+            let center_y = ((PAD_TOP + PILL_HEIGHT / 2.0) * scale) as u32;
+            assert!(alpha_at(&frame, w / 2, center_y) > 250, "body is opaque");
+            let below = ((PAD_TOP + PILL_HEIGHT + 3.0) * scale) as u32;
+            assert!((10..120).contains(&alpha_at(&frame, w / 2, below)), "soft shadow below");
             // Premultiplied: no channel exceeds alpha.
             assert!(pixels.chunks(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
         }
@@ -209,11 +491,12 @@ mod tests {
     #[test]
     fn louder_means_taller_bars() {
         let lit = |level: f32| {
-            let (w, h, pixels) = render(Phase::Listening, &[level; BARS], Duration::ZERO, 1.0);
+            let (w, h, pixels) = render(Phase::Listening(Style::Plain), &[level; BARS], Duration::ZERO, 1.0);
             // Count bright pixels in the bar area.
+            let left = (PAD_X + FIRST_BAR - 3.0) as u32;
             (0..h)
-                .flat_map(|y| (40..w - 13).map(move |x| (x, y)))
-                .filter(|&(x, y)| pixels[((y * w + x) * 4) as usize] > 200)
+                .flat_map(|y| (left..w).map(move |x| (x, y)))
+                .filter(|&(x, y)| pixels[((y * w + x) * 4) as usize] > 120)
                 .count()
         };
         assert!(lit(0.0) > 0, "silent bars are still visible dots");
@@ -223,8 +506,73 @@ mod tests {
 
     #[test]
     fn phases_look_different() {
-        let frame = |phase| render(phase, &[0.3; BARS], Duration::from_millis(500), 1.0).2;
-        assert_ne!(frame(Phase::Listening), frame(Phase::HandsFree));
-        assert_ne!(frame(Phase::Listening), frame(Phase::Transcribing));
+        for (i, a) in ALL.iter().enumerate() {
+            for b in &ALL[i + 1..] {
+                assert_ne!(frame(*a).2, frame(*b).2, "{a:?} vs {b:?}");
+            }
+        }
+        assert!(frame(Phase::Hidden).2.iter().all(|&c| c == 0), "hidden draws nothing");
+    }
+
+    /// Mean colour of the strongly coloured pixels around the mark.
+    fn mark_color(frame: &Frame) -> [f32; 3] {
+        let (w, _, pixels) = frame;
+        let (mx, my) = ((PAD_X + PILL_HEIGHT / 2.0) as u32, (PAD_TOP + PILL_HEIGHT / 2.0) as u32);
+        let mut sum = [0.0; 3];
+        let mut n = 0.0;
+        for y in my - 8..my + 8 {
+            for x in mx - 8..mx + 8 {
+                let p = &pixels[((y * w + x) * 4) as usize..][..3];
+                let (b, g, r) = (p[0] as f32, p[1] as f32, p[2] as f32);
+                if r.max(g).max(b) - r.min(g).min(b) > 60.0 {
+                    sum = [sum[0] + r, sum[1] + g, sum[2] + b];
+                    n += 1.0;
+                }
+            }
+        }
+        assert!(n > 20.0, "the mark is drawn");
+        sum.map(|c| c / n)
+    }
+
+    #[test]
+    fn polish_is_violet_in_every_phase() {
+        for (phase, name) in SHOWN {
+            let (plain, polish) = (frame(phase(Style::Plain)), frame(phase(Style::Polish)));
+            assert_ne!(plain.2, polish.2, "{name}: plain and polish differ");
+            let [r, g, b] = mark_color(&polish);
+            assert!(b > r && r > g && b > 1.5 * g, "{name}: polish mark is violet: {r} {g} {b}");
+            let [r, g, b] = mark_color(&plain);
+            assert!(r > b && r > g, "{name}: plain mark is red or amber: {r} {g} {b}");
+        }
+    }
+
+    #[test]
+    fn phase_codes_round_trip() {
+        for phase in ALL {
+            assert_eq!(Phase::from_code(phase.code()), phase);
+        }
+        assert_eq!(Phase::from_code(99), Phase::Hidden);
+    }
+
+    #[test]
+    fn short_waits_keep_showing_the_recording() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut timeline = Timeline::new(start);
+        assert_eq!(timeline.set(Phase::Listening(Style::Plain), at(0)), Some(Phase::Hidden));
+        assert_eq!(timeline.set(Phase::Listening(Style::Plain), at(10)), None);
+        // A longer hotkey switched the recording to a polished prompt.
+        timeline.set(Phase::Listening(Style::Polish), at(100));
+        timeline.set(Phase::Transcribing(Style::Polish), at(1000));
+        assert_eq!(timeline.drawn(at(1100)), Phase::Listening(Style::Polish), "no flicker");
+        assert_eq!(timeline.drawn(at(1200)), Phase::Transcribing(Style::Polish));
+        // The next queued dictation is plain: still the same wait, no step back.
+        timeline.set(Phase::Transcribing(Style::Plain), at(1300));
+        assert_eq!(timeline.drawn(at(1310)), Phase::Transcribing(Style::Plain));
+        assert_eq!(timeline.shown_for(at(1300)), Duration::from_millis(1300));
+        timeline.set(Phase::Hidden, at(1400));
+        assert_eq!(timeline.drawn(at(1500)), Phase::Hidden);
+        timeline.set(Phase::HandsFree(Style::Plain), at(2000));
+        assert_eq!(timeline.shown_for(at(2000)), Duration::ZERO, "restarts when shown again");
     }
 }
