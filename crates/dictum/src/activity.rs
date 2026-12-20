@@ -7,6 +7,15 @@ use crate::hotkey::Style;
 use crate::indicator::Phase;
 use crate::ui::Status;
 
+/// What a dictation's text will become, as the tray and the indicator show it: the polish
+/// hotkey without a working polisher (no API key, say) inserts plain text, and they say so.
+pub fn shown(style: Style, polishes: bool) -> Style {
+    match style {
+        Style::Polish if polishes => Style::Polish,
+        _ => Style::Plain,
+    }
+}
+
 /// What the app is doing, as far as the tray and the indicator tell. A style here is what the
 /// text will become: `Polish` only if it will really be polished (the polish hotkey with a
 /// working polisher), so the indicator never promises a rewrite that won't happen.
@@ -65,6 +74,14 @@ mod tests {
 
     fn view(activity: &Activity) -> (Status, String, Phase) {
         activity.view("fn")
+    }
+
+    #[test]
+    fn polish_without_a_polisher_shows_plain() {
+        assert_eq!(shown(Style::Polish, true), Style::Polish);
+        assert_eq!(shown(Style::Polish, false), Style::Plain, "no API key: plain text is inserted");
+        assert_eq!(shown(Style::Plain, true), Style::Plain);
+        assert_eq!(shown(Style::Plain, false), Style::Plain);
     }
 
     #[test]

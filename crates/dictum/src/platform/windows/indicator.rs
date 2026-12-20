@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::wide;
 use crate::indicator::{self, FPS, Meter, PAD_BOTTOM, Phase, Timeline};
 
-/// Posted with the new phase in `wparam`.
+/// Posted with the new phase in `wparam` ([`Phase::code`]).
 pub const WM_PHASE: u32 = WM_APP + 20;
 const TIMER: usize = 1;
 /// Gap between the indicator and the bottom of the work area (above the taskbar), logical px.
@@ -138,18 +138,10 @@ pub fn create(meter: Arc<Mutex<Meter>>) -> Result<HWND> {
     Ok(hwnd)
 }
 
-pub fn phase_to_wparam(phase: Phase) -> WPARAM {
-    phase.code()
-}
-
-fn phase_from_wparam(wparam: WPARAM) -> Phase {
-    Phase::from_code(wparam)
-}
-
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_PHASE => {
-            set_phase(phase_from_wparam(wparam));
+            set_phase(Phase::from_code(wparam));
             0
         }
         WM_TIMER => {

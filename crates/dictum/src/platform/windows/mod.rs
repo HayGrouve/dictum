@@ -72,7 +72,7 @@ impl Ui {
         *self.shared.status.lock().unwrap() = (status, tooltip);
         unsafe { PostMessageW(self.hwnd(), WM_STATUS, 0, 0) };
         if self.indicator != 0 {
-            let wparam = indicator::phase_to_wparam(phase);
+            let wparam = phase.code();
             unsafe { PostMessageW(self.indicator as HWND, indicator::WM_PHASE, wparam, 0) };
         }
     }

@@ -1,12 +1,19 @@
-//! Tray icons drawn at runtime: a white glyph on a coloured disc. The disc says what is happening
-//! (grey ready, red listening, violet listening for a polished prompt, amber waiting for the text,
-//! blue loading, dark red with "!" for an error); the glyph is a microphone, or a sparkle when the
-//! text will be polished.
+//! Tray icons drawn at runtime: a glyph on a coloured disc. The disc says what is happening (grey
+//! ready, red listening, violet listening for a polished prompt, amber waiting for the text, blue
+//! loading, red with "!" for an error); the glyph is a white microphone, or a sparkle when the
+//! text will be polished (deep violet on amber: Claude is on it).
 
 // Also built into the build script (for the app icon), so it uses nothing else of the crate
 // but `ui.rs`.
 
-use crate::ui::{AMBER, RED, Status, VIOLET};
+use crate::ui::{RED, Status, VIOLET};
+
+/// Darker than the indicator's amber (`ui::AMBER`, bright on the dark pill), so a white glyph reads
+/// on it (3.2:1) and the disc stands out on a light taskbar.
+const AMBER: [u8; 3] = [0xd9, 0x77, 0x06];
+/// The sparkle while a polished prompt is awaited: violet, and 3.4:1 against the amber disc.
+const DEEP_VIOLET: [u8; 3] = [0x4c, 0x1d, 0x95];
+const WHITE: [u8; 3] = [0xff; 3];
 
 pub const SIZE: u32 = 32;
 
@@ -16,8 +23,10 @@ fn color(status: Status) -> [u8; 3] {
         Status::Recording => RED,
         Status::RecordingPolish => VIOLET,
         Status::Transcribing | Status::TranscribingPolish => AMBER,
-        Status::Loading => [0x3e, 0x63, 0xdd],
-        Status::Error => [0x9b, 0x1c, 0x1c],
+        // Cyan-blue: apart from polish violet even for red-green colour blindness.
+        Status::Loading => [0x02, 0x84, 0xc7],
+        // Clearly darker than recording red, but still visible on a dark taskbar.
+        Status::Error => [0xb9, 0x1c, 0x1c],
     }
 }
 
@@ -48,10 +57,11 @@ pub fn rgba_sized(status: Status, size: u32) -> Vec<u8> {
     let scale = 32.0 / size as f32;
     let base = color(status).map(f32::from);
     let glyph = glyph(status);
+    let ink = if status == Status::TranscribingPolish { DEEP_VIOLET } else { WHITE }.map(f32::from);
     let mut out = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
         for x in 0..size {
-            let (mut disc, mut rim, mut white) = (0u32, 0u32, 0u32);
+            let (mut disc, mut rim, mut inked) = (0u32, 0u32, 0u32);
             for sy in 0..SS {
                 for sx in 0..SS {
                     let px = (x as f32 + (sx as f32 + 0.5) / SS as f32) * scale;
@@ -64,7 +74,7 @@ pub fn rgba_sized(status: Status, size: u32) -> Vec<u8> {
                         if d > 15.5 - scale {
                             rim += 1;
                         } else if in_glyph(glyph, px, py) {
-                            white += 1;
+                            inked += 1;
                         }
                     }
                 }
@@ -75,10 +85,10 @@ pub fn rgba_sized(status: Status, size: u32) -> Vec<u8> {
             } else {
                 // Lit from above: a touch lighter at the top, darker at the bottom.
                 let light = 1.08 - 0.16 * (y as f32 + 0.5) / size as f32;
-                let (rim, white) = (rim as f32 / disc as f32, white as f32 / disc as f32);
-                base.map(|c| {
-                    let c = (c * light).min(255.0);
-                    c * (1.0 - rim - white) + c * 0.78 * rim + 255.0 * white
+                let (rim, inked) = (rim as f32 / disc as f32, inked as f32 / disc as f32);
+                std::array::from_fn(|i| {
+                    let c = (base[i] * light).min(255.0);
+                    c * (1.0 - rim - inked) + c * 0.78 * rim + ink[i] * inked
                 })
             };
             out.extend_from_slice(&[
@@ -115,7 +125,7 @@ pub fn sparkle(x: f32, y: f32, radius: f32) -> f32 {
     let (x, y) = (x.abs(), y.abs());
     // The corner circle's centre sits a little outside the square and passes through the tips,
     // which keeps some body in the middle.
-    let c = 1.12 * radius;
+    let c = 1.22 * radius;
     let cut = ((c - radius).powi(2) + c * c).sqrt();
     let square = (x - radius).max(y - radius);
     let outside_cut = cut - ((x - c).powi(2) + (y - c).powi(2)).sqrt();
@@ -155,7 +165,8 @@ mod tests {
             let px = rgba(status);
             assert_eq!(px.len(), (SIZE * SIZE * 4) as usize);
             assert_eq!(px[3], 0, "corners are transparent");
-            assert_eq!(pixel(&px, SIZE, 16, 13), [255, 255, 255, 255], "{status:?}: glyph is white");
+            let ink = if status == Status::TranscribingPolish { DEEP_VIOLET } else { WHITE };
+            assert_eq!(pixel(&px, SIZE, 16, 13), [ink[0], ink[1], ink[2], 255], "{status:?}: glyph");
             assert_eq!(pixel(&px, SIZE, 6, 16)[3], 255, "{status:?}: disc is opaque");
         }
     }
