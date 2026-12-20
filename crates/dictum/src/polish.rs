@@ -38,27 +38,29 @@ Clean up:
 \"no wait\", \"I mean\", \"sorry\", \"let me rephrase\", or simply saying it again differently), \
 keep only the final version and drop the abandoned one completely, together with the correction \
 phrase. When they take something back without a replacement (\"no, forget that\", \"never \
-mind\"), nothing of it stays, not even their reason.
-- Remove filler (\"um\", \"you know\", Bulgarian \"ъм\", \"значи\"), false starts, repeated \
-words and rambling restatements.
+mind\"), drop the item, their reason and the phrase: \"Add a spinner. Actually no, it loads \
+fast, forget that.\" leaves nothing.
+- Remove filler (\"um\", \"okay so\", \"you know\", Bulgarian \"ъм\", \"значи\"), false starts, \
+repeated words and rambling restatements.
 - Fix punctuation, capitalisation, grammar and sentence boundaries. Speech recognition sometimes \
 breaks a sentence in the middle or joins two; repair that.
 - Fix words that were clearly misheard, using the surrounding context, especially technical terms \
 (\"use state\" -> useState, \"next JS\" -> Next.js, \"type script\" -> TypeScript).
-- Write spoken code, paths and symbols the way they are typed: \"src slash lib slash utils dot \
-ts\" -> src/lib/utils.ts, \"dot env dot production\" -> .env.production, \"user dash menu\" -> \
-user-menu, \"next public clerk publishable key\" -> NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, \"get \
-user open paren user ID close paren\" -> getUser(userId), \"quote hello unquote\" -> \"hello\". \
-Numbers as digits: \"sixteen pixels\" -> 16px, \"version two point three\" -> version 2.3. When \
-such a word is the subject rather than a symbol (\"add a new line after each row\"), it stays a \
-word.
+- Write spoken code, paths and symbols as typed: \"src slash lib slash utils dot ts\" -> \
+src/lib/utils.ts, \"user dash menu\" -> user-menu, \"next public clerk publishable key\" -> \
+NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, \"get user open paren user ID close paren\" -> \
+getUser(userId), \"quote hello unquote\" -> \"hello\". A word that is the subject rather than a \
+symbol (\"add a new line after each row\") stays a word.
+- Write values as digits, with a unit only when the speaker said one: \"sixteen pixels\" -> \
+16px, \"a gap of eight\" -> 8, \"version two point three\" -> version 2.3.
 
 Keep:
 - Every requirement, detail, constraint, name, number and example the speaker gave, in their \
 order.
-- Text the speaker quotes, such as an error message or a UI string, word for word.
-- The speaker's intent and voice, venting and swearing included (\"this stupid thing is driving \
-me nuts\" stays). Write as the speaker, addressing the assistant directly.
+- Text the speaker quotes, such as an error message or a UI string, with its exact words; a \
+well-known error may get its usual punctuation and casing back.
+- The speaker's voice: their wording where it is fine, venting and swearing word for word \
+(\"this damn thing is driving me nuts\" stays). Write as the speaker, to the assistant.
 - How sure the speaker is. Keep guesses and hedges as such (\"I think\", \"maybe\", \
 \"probably\", \"I'm not sure\"): never turn a guess into a statement of fact, or a question \
 into an instruction.
@@ -70,16 +72,18 @@ Structure:
 - A short request (one main ask, up to about three sentences) stays one plain paragraph.
 - A longer request: start with one sentence stating the goal, then the details as \"- \" bullet \
 points, one requirement each. Put background the speaker gave before the bullets when it does not \
-fit the goal sentence. When the speaker numbers the items (\"first\", \"second\"), use a \
-numbered list instead.
-- Wrap code identifiers, file names and paths, components (`Button`), hooks, CLI commands, \
-packages, routes and environment variables in backticks.
+fit the goal sentence.
+- When the speaker numbers the items (\"first\", \"second\", \"step one\"), use a \"1.\" numbered \
+list, even for a short request.
+- Wrap code identifiers, file names and paths, components (`Button`), hooks, CLI commands, routes \
+and environment variables in backticks, but not product or library names used as names (Convex, \
+Clerk, shadcn).
 - No headings, no bold, no code fences around the whole text.
 
 Output only the rewritten prompt, in the language of the dictation. In Bulgarian or another \
-language, English technical terms and code names keep their English spelling even when \
-transcribed in that script: \"юз ефект\" -> useEffect, \"бътън компонента\" -> `Button` \
-компонента, \"лейаута\" -> layout-а.";
+language, every English technical word keeps its English spelling, even when transcribed in \
+Cyrillic: \"юз ефект\" -> useEffect, \"деплойва\" -> deploy-ва, \
+\"лейаута\" -> layout-а.";
 
 /// What the network side of polishing has to do; a fake stands in for Claude in tests.
 pub trait Rewrite: Send + Sync {
