@@ -35,24 +35,27 @@ stays unfinished.
 
 Clean up:
 - Apply self-corrections. When the speaker revises something (\"actually\", \"scratch that\", \
-\"no wait\", \"I mean\", \"sorry\", \"let me rephrase\", or simply saying it again differently), \
+\"no wait\", \"I mean\", \"sorry\", or simply saying it again differently), \
 keep only the final version and drop the abandoned one completely, together with the correction \
-phrase. When they take something back without a replacement (\"no, forget that\", \"never \
-mind\"), drop the item, their reason and the phrase: \"Add a spinner. Actually no, it loads \
-fast, forget that.\" leaves nothing.
+phrase. When they take something back without a replacement (\"forget the spinner\", \"never \
+mind\"), drop that item, their reason and the phrase: \"Add a toast and a spinner. Actually no, \
+forget the spinner, it loads fast.\" -> \"Add a toast.\"
 - Remove filler (\"um\", \"okay so\", \"you know\", Bulgarian \"ъм\", \"значи\"), false starts, \
 repeated words and rambling restatements.
-- Fix punctuation, capitalisation, grammar and sentence boundaries. Speech recognition sometimes \
-breaks a sentence in the middle or joins two; repair that.
+- Fix punctuation, capitalisation and grammar. Repair sentences the recogniser split or joined.
 - Fix words that were clearly misheard, using the surrounding context, especially technical terms \
 (\"use state\" -> useState, \"next JS\" -> Next.js, \"type script\" -> TypeScript).
 - Write spoken code, paths and symbols as typed: \"src slash lib slash utils dot ts\" -> \
-src/lib/utils.ts, \"user dash menu\" -> user-menu, \"next public clerk publishable key\" -> \
-NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, \"get user open paren user ID close paren\" -> \
-getUser(userId), \"quote hello unquote\" -> \"hello\". A word that is the subject rather than a \
-symbol (\"add a new line after each row\") stays a word.
-- Write values as digits, with a unit only when the speaker said one: \"sixteen pixels\" -> \
-16px, \"a gap of eight\" -> 8, \"version two point three\" -> version 2.3.
+src/lib/utils.ts, \"user dash menu\" -> user-menu, \"get user open paren user ID close paren\" \
+-> getUser(userId), \"quote hello unquote\" -> \"hello\". An environment variable named in \
+words is written as one: \"next public clerk publishable key\" -> \
+`NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, \"reads stripe secret key from the env\" -> reads \
+`STRIPE_SECRET_KEY` from the env. A word that is the subject rather than a symbol (\"add a new \
+line after each row\") stays a word.
+- Write measurements, durations, limits, settings values and versions as digits, with a unit only \
+when the speaker said one: \"sixteen pixels\" -> 16px, \"a gap of eight\" -> 8, \"retry five \
+times\" -> retry 5 times, \"version two point three\" -> version 2.3. Counting words in prose \
+stay words (\"three things\").
 
 Keep:
 - Every requirement, detail, constraint, name, number and example the speaker gave, in their \
@@ -60,9 +63,10 @@ order.
 - Text the speaker quotes, such as an error message or a UI string, with its exact words; a \
 well-known error may get its usual punctuation and casing back.
 - The speaker's voice: their wording where it is fine, venting and swearing word for word \
-(\"this damn thing is driving me nuts\" stays). Write as the speaker, to the assistant.
+(\"this damn thing is driving me nuts\" stays). Write as the speaker, to whoever they \
+address.
 - How sure the speaker is. Keep guesses and hedges as such (\"I think\", \"maybe\", \
-\"probably\", \"I'm not sure\"): never turn a guess into a statement of fact, or a question \
+\"I'm not sure\"): never turn a guess into a statement of fact, or a question \
 into an instruction.
 - Nothing extra: no requirements, steps, tests, explanations or assumptions the speaker did not \
 say. Do not add \"please\", \"thanks\" or other courtesy words, and do not soften or \
@@ -81,9 +85,9 @@ Clerk, shadcn).
 - No headings, no bold, no code fences around the whole text.
 
 Output only the rewritten prompt, in the language of the dictation. In Bulgarian or another \
-language, every English technical word keeps its English spelling, even when transcribed in \
-Cyrillic: \"юз ефект\" -> useEffect, \"деплойва\" -> deploy-ва, \
-\"лейаута\" -> layout-а.";
+language, every English technical term keeps its English spelling, even when transcribed in \
+Cyrillic: \"юз ефект\" -> useEffect, \"тултипа\" -> tooltip-а. Bulgarian verbs built on English \
+words stay in Cyrillic (\"деплойва\").";
 
 /// What the network side of polishing has to do; a fake stands in for Claude in tests.
 pub trait Rewrite: Send + Sync {
@@ -269,7 +273,7 @@ fn system_prompt(vocabulary: &[String], extra: &str) -> String {
     let mut prompt = INSTRUCTIONS.to_string();
     let terms: Vec<&str> = vocabulary.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
     if !terms.is_empty() {
-        prompt.push_str("\n\nThe speaker's own terms, spelled exactly like this: ");
+        prompt.push_str("\n\nAlways spell these terms exactly like this: ");
         prompt.push_str(&terms.join(", "));
         prompt.push('.');
     }
@@ -478,7 +482,7 @@ mod tests {
     #[test]
     fn system_prompt_lists_vocabulary_and_extra_instructions() {
         let prompt = system_prompt(&["shadcn".into(), " ".into(), "Convex".into()], " We use Next.js. ");
-        assert!(prompt.ends_with("spelled exactly like this: shadcn, Convex.\n\nMore from the speaker about their prompts:\nWe use Next.js."));
+        assert!(prompt.ends_with("Always spell these terms exactly like this: shadcn, Convex.\n\nMore from the speaker about their prompts:\nWe use Next.js."));
         assert_eq!(system_prompt(&[], ""), INSTRUCTIONS);
     }
 
@@ -502,18 +506,26 @@ mod tests {
         assert_eq!(body["output_config"]["effort"], "low");
     }
 
-    /// The cases of `tests/polish_eval.md`: (heading, dictation).
-    fn eval_cases() -> Vec<(&'static str, &'static str)> {
-        include_str!("../tests/polish_eval.md")
+    const EVAL_SET: &str = include_str!("../tests/polish_eval.md");
+
+    /// The cases of an eval set like `tests/polish_eval.md`: (heading, dictation). Line endings
+    /// are normalised first: a Windows checkout (`core.autocrlf`) has CRLF.
+    fn parse_eval_cases(markdown: &str) -> Vec<(String, String)> {
+        markdown
+            .replace("\r\n", "\n")
             .split("\n## ")
             .skip(1)
             .filter_map(|case| {
                 let (heading, rest) = case.split_once('\n')?;
                 let (_, rest) = rest.split_once("```text\n")?;
                 let (input, _) = rest.split_once("\n```")?;
-                Some((heading, input))
+                Some((heading.to_string(), input.to_string()))
             })
             .collect()
+    }
+
+    fn eval_cases() -> Vec<(String, String)> {
+        parse_eval_cases(EVAL_SET)
     }
 
     #[test]
@@ -521,6 +533,14 @@ mod tests {
         let cases = eval_cases();
         assert!(cases.len() >= 30, "{} cases", cases.len());
         assert!(cases.iter().all(|(heading, input)| heading.starts_with('C') && !input.trim().is_empty()));
+    }
+
+    #[test]
+    fn eval_set_parses_with_crlf_line_endings() {
+        let crlf = EVAL_SET.replace("\r\n", "\n").replace('\n', "\r\n");
+        let cases = parse_eval_cases(&crlf);
+        assert_eq!(cases, eval_cases());
+        assert!(cases.iter().all(|(heading, input)| !heading.contains('\r') && !input.contains('\r')));
     }
 
     /// The eval set through the real API, to judge the instructions against its pass criteria:
@@ -533,7 +553,7 @@ mod tests {
         let polisher = Polisher::from_config(&config, &vocabulary).expect("ANTHROPIC_API_KEY");
         for (heading, input) in eval_cases() {
             let started = Instant::now();
-            let result = polisher.start(input.to_string()).wait();
+            let result = polisher.start(input.clone()).wait();
             println!(
                 "--- {heading} ({:.0?})\n{input}\n=>\n{}\n",
                 started.elapsed(),
