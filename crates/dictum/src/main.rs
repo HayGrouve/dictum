@@ -7,6 +7,7 @@
 // supported platforms; the settings window and updater are Windows-only so far.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod activity;
 mod config;
 mod hotkey;
 mod icons;

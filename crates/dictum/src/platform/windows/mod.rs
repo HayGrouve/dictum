@@ -68,12 +68,14 @@ impl Ui {
         self.hwnd as HWND
     }
 
-    pub fn set_status(&self, status: Status, tooltip: String, phase: Phase) {
+    /// The tray icon and tooltip, and the indicator's phase (see `indicator::Timeline::set` for
+    /// `fresh_wait`).
+    pub fn set_status(&self, status: Status, tooltip: String, phase: Phase, fresh_wait: bool) {
         *self.shared.status.lock().unwrap() = (status, tooltip);
         unsafe { PostMessageW(self.hwnd(), WM_STATUS, 0, 0) };
         if self.indicator != 0 {
-            let wparam = indicator::phase_to_wparam(phase);
-            unsafe { PostMessageW(self.indicator as HWND, indicator::WM_PHASE, wparam, 0) };
+            let (wparam, lparam) = (phase.code(), LPARAM::from(fresh_wait));
+            unsafe { PostMessageW(self.indicator as HWND, indicator::WM_PHASE, wparam, lparam) };
         }
     }
 
@@ -308,15 +310,14 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
     ])
     .context("failed to build the tray menu")?;
 
-    let icons: Vec<(Status, Icon)> =
-        [Status::Loading, Status::Ready, Status::Recording, Status::Transcribing, Status::Error]
-            .into_iter()
-            .filter_map(|s| {
-                Icon::from_rgba(crate::icons::rgba(s), crate::icons::SIZE, crate::icons::SIZE)
-                    .ok()
-                    .map(|i| (s, i))
-            })
-            .collect();
+    let icons: Vec<(Status, Icon)> = Status::ALL
+        .into_iter()
+        .filter_map(|s| {
+            Icon::from_rgba(crate::icons::rgba(s), crate::icons::SIZE, crate::icons::SIZE)
+                .ok()
+                .map(|i| (s, i))
+        })
+        .collect();
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Dictum")

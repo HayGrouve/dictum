@@ -24,9 +24,11 @@ An optional second hotkey dictates polished prompts (see below).
 
 A second hotkey sends what you said to Claude, which rewrites it into the prompt you meant to
 type: self-corrections applied ("make it blue, actually scratch that, green" → "Make it green."),
-sentences repaired, misheard technical terms fixed, and longer requests structured as a goal plus
-bullet points with code names in backticks. It is tuned for prompts to AI coding assistants. The
-normal hotkey stays exactly as it is, so you can switch between the two.
+sentences repaired, misheard technical terms fixed, spoken paths and symbols written out ("app
+slash page dot tsx" → `app/page.tsx`), and longer requests structured as a goal plus bullet points
+(numbered when you count them off) with code names in backticks. It is tuned for prompts to AI
+coding assistants, in English or another language such as Bulgarian, with English technical terms
+kept in English. The normal hotkey stays exactly as it is, so you can switch between the two.
 
 It is off until you set it up in *Settings…* → *Polished prompts*: pick a hotkey ("Off" turns
 it off again) and paste your API key from console.anthropic.com. The key field then shows the
@@ -43,10 +45,11 @@ instructions = "We use Next.js App Router, Tailwind and Convex."   # optional
 ```
 
 Rewrites start while you are still talking: at every pause the text so far is sent, so when you
-release the key the result is often on its way already. The indicator stays amber until it
-arrives. If it fails or takes longer than `timeout_ms`, the plain text is inserted with an error
-sound. Your `vocabulary` is passed along so its spellings survive. A longer hotkey that contains
-the normal one (`fn+shift` with `fn`) works if you press the extra key within 300 ms.
+release the key the result is often on its way already. The indicator is violet for a polished
+prompt (a sparkle instead of the red dot) and stays violet until the text arrives. If it fails
+or takes longer than `timeout_ms`, the plain text is inserted with an error sound. Your
+`vocabulary` is passed along so its spellings survive. A longer hotkey that contains the normal
+one (`fn+shift` with `fn`) works if you press the extra key within 300 ms.
 
 If polishing fails, the log (*Open log*) says why. Common causes: the key's ID (`apikey_…`)
 pasted instead of the key, a key that isn't scoped to a workspace (create it inside one), or no
@@ -54,12 +57,17 @@ API credits on the account (API usage is billed separately from a Claude subscri
 
 While you dictate, a small bar at the bottom of the screen shows that Dictum is listening, with
 live levels from your microphone. In hands-free mode its red dot becomes a stop square, and it
-turns amber if transcription takes a moment. It never takes focus and clicks pass through it.
-Turn it off with `indicator = false` or in *Settings…*.
+turns amber if transcription takes a moment. With the polish hotkey it is violet instead, with a
+sparkle (or a violet stop square), and stays violet, the sparkle twinkling, while Claude
+rewrites the text; if polishing isn't set up (no API key), it stays red, as the plain text is
+what gets inserted. It never takes focus and clicks pass through it. Turn it off with
+`indicator = false` or in *Settings…*.
 
 An icon in the tray (Windows) or menu bar (macOS) shows the state (grey = ready, red =
-listening, amber = transcribing, blue = loading) and its menu has *Settings…*, *Open log*,
-*Start with Windows* / *Start at login*, *Check for updates*, *Restart* and *Quit*.
+listening, violet with a white sparkle = listening for a polished prompt, amber = transcribing,
+amber with a violet sparkle = finishing a polished prompt, blue = loading, dark red with "!" =
+something is wrong; the tooltip says what) and its menu has *Settings…*, *Open log*, *Start
+with Windows* / *Start at login*, *Check for updates*, *Restart* and *Quit*.
 Short sounds mark start/stop (can be turned off).
 
 On first launch Dictum downloads the speech model (~670 MB, checksum-verified, resumable) to

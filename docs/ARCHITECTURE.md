@@ -68,6 +68,12 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   a free `GET /v1/models`, at most every 10 s, so the first rewrite skips DNS, TCP and TLS.
 - **`audio.rs`** — cpal input stream opened once, then paused/resumed per dictation; follows
   default-device changes; mono mixdown in the callback.
+- **`activity.rs`** — what the tray (icon, tooltip) and the indicator show, from what the app is
+  doing (`Activity`: loading, error, the recording and the queue of dictations whose text isn't
+  in yet, each with the style its text will really get (`shown`: plain if the polisher is
+  unavailable)), and whether the wait shown is for the recording that just ended (only then
+  does the indicator hold the recording for 150 ms, so a quick result doesn't flash).
+  `app.rs`'s `Board` keeps one and shows it.
 - **`app.rs`** — thread wiring, model download/load, status board → tray, safety nets (missed
   key-up watchdog, max recording length, accidental taps < 250 ms). The controller asks the
   platform for a clipboard snapshot when a dictation that pastes (with `restore_clipboard`)
@@ -115,7 +121,11 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   the monitor of the foreground window. The board posts it the phase, and the controller feeds
   mic chunks into a shared level meter. A 30 fps timer runs only while it is visible. Frames are
   drawn in software by `indicator.rs` (platform independent, anti-aliased via signed distance
-  fields) and handed to `UpdateLayeredWindow`.
+  fields, with the pill's shadow inside the frame) and handed to `UpdateLayeredWindow`.
+  `indicator::Timeline` (shared with macOS) decides what to draw when; the tray icons come from
+  `icons.rs` (also built into `build.rs` for the app icon, so it and `ui.rs` use nothing else of
+  the crate). `DICTUM_PREVIEW_DIR=… cargo test -p dictum write_previews -- --ignored` renders
+  every indicator phase and tray icon to PNGs, with a contact sheet.
 
 - **`platform/macos/`** — same surface as `platform/windows/`:
   - `tap.rs`: a `CGEventTap` (`kCGEventKeyDown/KeyUp/FlagsChanged`) on its own `CFRunLoop`

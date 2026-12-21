@@ -13,15 +13,15 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, select};
 use dictum_engine::{Parakeet, Vad};
 
+use crate::activity::{self, Activity};
 use crate::audio::Mic;
 use crate::config::{Bindings, Config, InsertMethod};
 use crate::hotkey::{Action, Hotkey, Style};
-use crate::indicator::Phase;
 use crate::paths::Paths;
 use crate::pipeline::{Dictation, Done, SessionId, SpecControl, Stopped, Worker};
 use crate::platform::{self, SnapshotTicket, Ui};
 use crate::polish::{Pending, Polisher};
-use crate::ui::{Cue, Status};
+use crate::ui::Cue;
 
 #[derive(Debug)]
 pub enum Command {
@@ -29,45 +29,19 @@ pub enum Command {
     Quit,
 }
 
-/// Turns app state into the tray icon + tooltip.
+/// Turns app state into the tray icon + tooltip and the indicator.
 pub struct Board {
     ui: Ui,
     hotkey: String,
-    state: Mutex<BoardState>,
-}
-
-#[derive(Default)]
-struct BoardState {
-    loading: Option<String>,
-    error: Option<String>,
-    recording: bool,
-    hands_free: bool,
-    pending: usize,
+    state: Mutex<Activity>,
 }
 
 impl Board {
-    fn update(&self, f: impl FnOnce(&mut BoardState)) {
+    fn update(&self, f: impl FnOnce(&mut Activity)) {
         let mut state = self.state.lock().unwrap();
         f(&mut state);
-        let (status, text) = if let Some(error) = &state.error {
-            (Status::Error, format!("Dictum: {error}"))
-        } else if let Some(loading) = &state.loading {
-            (Status::Loading, format!("Dictum: {loading}"))
-        } else if state.recording {
-            (Status::Recording, "Dictum: listening…".to_string())
-        } else if state.pending > 0 {
-            (Status::Transcribing, "Dictum: transcribing…".to_string())
-        } else {
-            (Status::Ready, format!("Dictum: hold {} to dictate", self.hotkey))
-        };
-        let phase = if state.recording {
-            if state.hands_free { Phase::HandsFree } else { Phase::Listening }
-        } else if state.pending > 0 {
-            Phase::Transcribing
-        } else {
-            Phase::Hidden
-        };
-        self.ui.set_status(status, text, phase);
+        let view = state.view(&self.hotkey);
+        self.ui.set_status(view.status, view.tooltip, view.phase, view.fresh_wait);
     }
 }
 
@@ -118,11 +92,7 @@ pub fn run() -> Result<()> {
             Some(polish) => format!("{} (or {polish} for a polished prompt)", bindings.hotkey),
             None => bindings.hotkey.to_string(),
         },
-        state: Mutex::new(BoardState {
-            loading: Some("starting…".into()),
-            error: config_error.or(polish_error),
-            ..Default::default()
-        }),
+        state: Mutex::new(Activity::starting(config_error.or(polish_error))),
     });
     board.update(|_| {});
 
@@ -208,7 +178,8 @@ pub fn run() -> Result<()> {
                         platform::discard_clipboard_snapshot(ticket);
                     }
                 }
-                board.update(|s| s.pending = s.pending.saturating_sub(1));
+                // Covers the wait for the rewrite too: the indicator stays violet until now.
+                board.update(Activity::finished);
             }
         });
     }
@@ -430,6 +401,11 @@ impl Controller {
         }
     }
 
+    /// What the current recording's text will become, as the tray and the indicator show it.
+    fn shown_style(&self) -> Style {
+        activity::shown(self.style, self.polisher.is_some())
+    }
+
     /// The hotkey that started the current recording.
     fn hotkey(&self) -> &Hotkey {
         match (self.style, &self.hotkeys.polish) {
@@ -444,6 +420,8 @@ impl Controller {
             Action::Start(style) if self.dictation.is_recording() => {
                 self.style = style;
                 self.dictation.set_style(style);
+                let shown = self.shown_style();
+                self.board.update(|s| s.recording = Some(shown));
                 if style == Style::Polish {
                     self.warm_at.get_or_insert_with(|| Instant::now() + WARM_AFTER);
                 }
@@ -487,7 +465,8 @@ impl Controller {
                 log::debug!("recording started with {} ({style:?})", self.hotkey());
                 self.mode = Mode::Holding { since: Instant::now() };
                 self.warm_at = (style == Style::Polish).then(|| Instant::now() + WARM_AFTER);
-                self.board.update(|s| s.recording = true);
+                let shown = self.shown_style();
+                self.board.update(|s| s.recording = Some(shown));
                 self.ui.cue(Cue::Start);
                 let restores =
                     self.config.insert_method == InsertMethod::Paste && self.config.restore_clipboard;
@@ -522,16 +501,21 @@ impl Controller {
         let kind = if self.style == Style::Polish { " for a polished prompt" } else { "" };
         self.mode = Mode::Idle;
         self.warm_at = None;
-        let stopped = self.dictation.stop(released);
+        // Every successful stop sends the worker exactly one `Finish`, and the output thread
+        // takes the pending entry off when that result is done. A short dictation can come back
+        // before `dictation.stop` even returns, so the entry goes in first: added afterwards it
+        // could be taken off before it was there, leaving the indicator waiting for ever. A
+        // failed stop sends nothing, so its entry comes off again; it is still the last one, as
+        // only this thread adds entries.
+        let shown = self.shown_style();
         self.board.update(|s| {
-            s.recording = false;
-            s.hands_free = false;
             s.error = None;
-            // Every successful stop queues exactly one result for the output thread.
-            if stopped.is_ok() {
-                s.pending += 1;
-            }
+            s.stopped(shown);
         });
+        let stopped = self.dictation.stop(released);
+        if stopped.is_err() {
+            self.board.update(Activity::unqueue_last);
+        }
         match stopped {
             Ok(Stopped::Pending(session)) => {
                 if let Some(ticket) = self.snapshot.take() {
@@ -562,10 +546,7 @@ impl Controller {
         self.discard_snapshot();
         self.mode = Mode::Idle;
         self.warm_at = None;
-        self.board.update(|s| {
-            s.recording = false;
-            s.hands_free = false;
-        });
+        self.board.update(Activity::discarded);
     }
 
     /// The current recording won't paste: drop its clipboard snapshot.

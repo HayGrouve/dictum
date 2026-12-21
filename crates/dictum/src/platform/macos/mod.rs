@@ -74,13 +74,15 @@ fn on_main<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 }
 
 impl Ui {
-    pub fn set_status(&self, status: Status, tooltip: String, phase: Phase) {
+    /// The menu bar icon and tooltip, and the indicator's phase (see `indicator::Timeline::set`
+    /// for `fresh_wait`).
+    pub fn set_status(&self, status: Status, tooltip: String, phase: Phase, fresh_wait: bool) {
         *self.shared.status.lock().unwrap() = (status, tooltip);
         let indicator = self.shared.indicator;
         main_async(move || {
             refresh_tray();
             if indicator {
-                indicator::set_phase(phase);
+                indicator::set_phase(phase, fresh_wait);
             }
         });
     }
@@ -393,15 +395,14 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
     ])
     .context("failed to build the menu")?;
 
-    let icons: Vec<(Status, Icon)> =
-        [Status::Loading, Status::Ready, Status::Recording, Status::Transcribing, Status::Error]
-            .into_iter()
-            .filter_map(|s| {
-                Icon::from_rgba(crate::icons::rgba(s), crate::icons::SIZE, crate::icons::SIZE)
-                    .ok()
-                    .map(|i| (s, i))
-            })
-            .collect();
+    let icons: Vec<(Status, Icon)> = Status::ALL
+        .into_iter()
+        .filter_map(|s| {
+            Icon::from_rgba(crate::icons::rgba(s), crate::icons::SIZE, crate::icons::SIZE)
+                .ok()
+                .map(|i| (s, i))
+        })
+        .collect();
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Dictum")

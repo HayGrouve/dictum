@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/icons.rs");
+    println!("cargo:rerun-if-changed=src/ui.rs");
     println!("cargo:rerun-if-changed=build.rs");
     let windows_target = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     // The resource compiler ships with Visual Studio; cross-checks from other hosts skip this.

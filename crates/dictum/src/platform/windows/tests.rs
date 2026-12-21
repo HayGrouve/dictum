@@ -636,20 +636,30 @@ fn indicator_shows_without_taking_focus() {
     };
 
     step("listening");
-    ui.set_status(Status::Recording, "Dictum: listening…".into(), Phase::Listening);
+    ui.set_status(Status::Recording, "Dictum: listening…".into(), Phase::Listening(Style::Plain), false);
     ui.level(&[0.1; 480]);
     pump_for(Duration::from_millis(300));
     assert_ne!(unsafe { IsWindowVisible(indicator) }, 0, "shown");
     assert_eq!(unsafe { GetForegroundWindow() }, edit, "focus stays in the app being dictated into");
 
     step("hands-free, then transcribing, then done");
-    ui.set_status(Status::Recording, "Dictum: listening…".into(), Phase::HandsFree);
+    ui.set_status(
+        Status::RecordingPolish,
+        "Dictum: listening…".into(),
+        Phase::HandsFree(Style::Polish),
+        false,
+    );
     pump_for(Duration::from_millis(100));
-    ui.set_status(Status::Transcribing, "Dictum: transcribing…".into(), Phase::Transcribing);
+    ui.set_status(
+        Status::TranscribingPolish,
+        "Dictum: transcribing…".into(),
+        Phase::Transcribing(Style::Polish),
+        true,
+    );
     pump_for(Duration::from_millis(300));
     assert_ne!(unsafe { IsWindowVisible(indicator) }, 0);
     assert_eq!(unsafe { GetForegroundWindow() }, edit);
-    ui.set_status(Status::Ready, "Dictum".into(), Phase::Hidden);
+    ui.set_status(Status::Ready, "Dictum".into(), Phase::Hidden, false);
     pump_for(Duration::from_millis(100));
     assert_eq!(unsafe { IsWindowVisible(indicator) }, 0, "hidden when idle");
     unsafe { DestroyWindow(edit) };
