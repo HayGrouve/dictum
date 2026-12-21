@@ -12,6 +12,9 @@
 //! only the rest is transcribed. Superseded speculations are skipped, or interrupted
 //! mid-inference if they are already running.
 //!
+//! The text so far (earlier segments plus the latest speculation) goes to the [`Preview`] each
+//! time it changes, for the indicator's live caption.
+//!
 //! Dictations started with the polish hotkey also send the full text to the [`Polisher`] once a
 //! pause gets long (`LongPause`, 256 ms); if nothing more is said, that rewrite is the one the
 //! output waits for.
@@ -33,6 +36,9 @@ use crate::hotkey::Style;
 use crate::polish::{Pending, Polisher};
 
 pub type SessionId = u64;
+
+/// Takes a dictation's text so far, processed as it would be inserted, whenever it changes.
+pub type Preview = Box<dyn Fn(SessionId, &str) + Send>;
 
 /// Speech recognition as the worker needs it.
 pub trait Transcriber: Send {
@@ -313,6 +319,11 @@ impl Dictation {
         self.current.is_some()
     }
 
+    /// The current recording's session (the last one's when not recording).
+    pub fn session(&self) -> SessionId {
+        self.next_session - 1
+    }
+
     /// Seconds of audio in the current recording.
     pub fn recorded(&self) -> Duration {
         self.current.as_ref().map_or(Duration::ZERO, |r| {
@@ -440,12 +451,27 @@ pub struct Worker<T: Transcriber> {
     text: TextOptions,
     trailing_space: bool,
     polisher: Option<Arc<Polisher>>,
+    preview: Option<Preview>,
     sessions: HashMap<SessionId, SessionState>,
 }
 
 impl<T: Transcriber> Worker<T> {
     pub fn new(transcriber: T, spec: Arc<SpecControl>, text: TextOptions, trailing_space: bool) -> Self {
-        Self { transcriber, spec, text, trailing_space, polisher: None, sessions: HashMap::new() }
+        Self {
+            transcriber,
+            spec,
+            text,
+            trailing_space,
+            polisher: None,
+            preview: None,
+            sessions: HashMap::new(),
+        }
+    }
+
+    /// Sends each dictation's text so far to `preview` while it is being transcribed.
+    pub fn with_preview(mut self, preview: Option<Preview>) -> Self {
+        self.preview = preview;
+        self
     }
 
     /// Enables the polish hotkey's rewrites; without a polisher its dictations stay plain.
@@ -481,7 +507,10 @@ impl<T: Transcriber> Worker<T> {
                         log::debug!("empty speculation dropped");
                         None
                     }
-                    Ok(Some(text)) => Some(text),
+                    Ok(Some(text)) => {
+                        self.preview(session, Some(&text));
+                        Some(text)
+                    }
                     Ok(None) => {
                         log::debug!("speculation superseded mid-run");
                         None
@@ -503,6 +532,7 @@ impl<T: Transcriber> Worker<T> {
             Job::Segment { session, segment } => {
                 let (text, _) = self.text_for(session, &segment);
                 self.sessions.entry(session).or_default().parts.push(text);
+                self.preview(session, None);
                 // Later segments start after this one: earlier speculations are of no further use.
                 self.spec.forget(session);
                 None
@@ -530,6 +560,9 @@ impl<T: Transcriber> Worker<T> {
                 if processed.is_empty() {
                     let latency = released.elapsed();
                     return Some(Done { session, text: None, polish: None, latency, speculation });
+                }
+                if let Some(preview) = &self.preview {
+                    preview(session, &processed);
                 }
                 let polish = match &self.polisher {
                     Some(polisher) if state.style == Style::Polish => {
@@ -574,6 +607,18 @@ impl<T: Transcriber> Worker<T> {
             return;
         }
         state.polish = Some(polisher.start(processed));
+    }
+
+    /// Sends the session's text so far, `last` (a speculative transcript of the speech after
+    /// its segments) included, to the preview.
+    fn preview(&self, session: SessionId, last: Option<&str>) {
+        let Some(preview) = &self.preview else { return };
+        let parts = self.sessions.get(&session).map_or(&[][..], |s| &s.parts[..]);
+        let joined = text::join_segments(parts.iter().cloned().chain(last.map(str::to_owned)));
+        let processed = text::process(&joined, &self.text);
+        if !processed.is_empty() {
+            preview(session, &processed);
+        }
     }
 
     /// Text of a segment, reusing a speculative transcript of the same speech; the flag says
@@ -683,11 +728,17 @@ mod tests {
     }
 
     fn rig_from(fake: Fake, polisher: Option<Arc<Polisher>>) -> Rig {
+        rig_previewing(fake, polisher, None)
+    }
+
+    fn rig_previewing(fake: Fake, polisher: Option<Arc<Polisher>>, preview: Option<Preview>) -> Rig {
         let (jobs_tx, jobs_rx) = crossbeam_channel::unbounded();
         let (done_tx, done_rx) = crossbeam_channel::unbounded();
         let spec = SpecControl::new().unwrap();
         let calls = fake.calls.clone();
-        let worker = Worker::new(fake, spec.clone(), TextOptions::default(), true).with_polisher(polisher);
+        let worker = Worker::new(fake, spec.clone(), TextOptions::default(), true)
+            .with_polisher(polisher)
+            .with_preview(preview);
         let worker = std::thread::spawn(move || worker.run(jobs_rx, done_tx));
         let dictation = Dictation::new(jobs_tx, spec, Some(Vad::new().unwrap()));
         Rig { dictation, done: done_rx, calls, worker }
@@ -743,6 +794,38 @@ mod tests {
         audio.extend(vec![0.0; 16_000 * 8 / 10]);
         audio.extend(jfk_between(8.19, 10.4));
         audio
+    }
+
+    #[test]
+    fn the_text_so_far_is_previewed_while_speaking() {
+        let seen = Arc::new(Mutex::new(Vec::<(SessionId, String)>::new()));
+        let sink = seen.clone();
+        let preview: Preview =
+            Box::new(move |session, text| sink.lock().unwrap().push((session, text.into())));
+        let calls = Arc::new(Calls::default());
+        let fake = Fake {
+            calls,
+            block_first_speculation: false,
+            speculation_takes: Duration::ZERO,
+            empty_speculations: false,
+        };
+        let mut rig = rig_previewing(fake, None, Some(preview));
+        rig.dictation.start(16_000, Style::Plain);
+        // "And so, my fellow Americans", a pause, "ask not", still talking.
+        feed(&mut rig.dictation, &jfk_until(4.31 + 0.3));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "no preview before the release");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let Stopped::Pending(session) = rig.dictation.stop(Instant::now()).unwrap() else {
+            panic!("speech expected")
+        };
+        let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        finish(rig);
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|(s, text)| *s == session && !text.is_empty()), "{seen:?}");
+        assert_eq!(seen.last().unwrap().1, done.text.unwrap().trim_end(), "ends on the text inserted");
     }
 
     #[test]

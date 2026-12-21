@@ -18,7 +18,7 @@ use crate::audio::Mic;
 use crate::config::{Bindings, Config, InsertMethod};
 use crate::hotkey::{Action, Hotkey, Style};
 use crate::paths::Paths;
-use crate::pipeline::{Dictation, Done, SessionId, SpecControl, Stopped, Worker};
+use crate::pipeline::{Dictation, Done, Preview, SessionId, SpecControl, Stopped, Worker};
 use crate::platform::{self, SnapshotTicket, Ui};
 use crate::polish::{Pending, Polisher};
 use crate::ui::Cue;
@@ -41,6 +41,7 @@ impl Board {
         let mut state = self.state.lock().unwrap();
         f(&mut state);
         let view = state.view(&self.hotkey);
+        self.ui.set_caption(&view.caption);
         self.ui.set_status(view.status, view.tooltip, view.phase, view.fresh_wait);
     }
 }
@@ -110,6 +111,10 @@ pub fn run() -> Result<()> {
         let spec = spec.clone();
         let polisher = polisher.clone();
         let models_dir = config.model_dir.clone().unwrap_or(paths.models_dir.clone());
+        let preview: Option<Preview> = (config.indicator && config.live_preview).then(|| {
+            let board = board.clone();
+            Box::new(move |session, text: &str| board.update(|s| s.previewed(session, text))) as Preview
+        });
         spawn("worker", move || {
             // Retry with backoff: the first run may happen offline or on a flaky connection.
             let mut delay = Duration::from_secs(15);
@@ -132,6 +137,7 @@ pub fn run() -> Result<()> {
             board.update(|s| s.loading = None);
             Worker::new(engine, spec, config.text_options(), config.trailing_space)
                 .with_polisher(polisher)
+                .with_preview(preview)
                 .run(job_rx, done_tx);
         });
     }
@@ -466,7 +472,11 @@ impl Controller {
                 self.mode = Mode::Holding { since: Instant::now() };
                 self.warm_at = (style == Style::Polish).then(|| Instant::now() + WARM_AFTER);
                 let shown = self.shown_style();
-                self.board.update(|s| s.recording = Some(shown));
+                let session = self.dictation.session();
+                self.board.update(|s| {
+                    s.recording = Some(shown);
+                    s.session = session;
+                });
                 self.ui.cue(Cue::Start);
                 let restores =
                     self.config.insert_method == InsertMethod::Paste && self.config.restore_clipboard;

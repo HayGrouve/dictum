@@ -2,7 +2,8 @@
 //! in software (anti-aliased with signed distance fields) so every platform shows the same thing.
 //!
 //! Plain dictation is red (a dot; a stop square hands-free) with white bars, and waits for its
-//! text in amber. A polished prompt is violet throughout, with a sparkle for the dot.
+//! text in amber. A polished prompt is violet throughout, with a sparkle for the dot. Above the
+//! pill, a [`Caption`] shows what has been recognised so far.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -10,6 +11,11 @@ use std::time::{Duration, Instant};
 use crate::hotkey::Style;
 use crate::icons::sparkle;
 use crate::ui::{AMBER, RED, VIOLET};
+
+mod caption;
+
+pub use self::caption::Caption;
+use self::caption::{Anchor, Captions};
 
 /// What the indicator shows; the style says whether the text will be polished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,9 +69,13 @@ const PAD_X: f32 = 8.0;
 const PAD_TOP: f32 = 6.0;
 /// Shadow below the pill: platforms lower the frame by this much so the pill keeps its margin.
 pub const PAD_BOTTOM: f32 = 12.0;
-/// Size of a frame (the pill and its shadow) in logical pixels.
-pub const WIDTH: f32 = PILL_WIDTH + 2.0 * PAD_X;
-pub const HEIGHT: f32 = PAD_TOP + PILL_HEIGHT + PAD_BOTTOM;
+/// The pill and its shadow in logical pixels.
+const PILL_FRAME_WIDTH: f32 = PILL_WIDTH + 2.0 * PAD_X;
+const PILL_FRAME_HEIGHT: f32 = PAD_TOP + PILL_HEIGHT + PAD_BOTTOM;
+/// Size of a frame in logical pixels: the pill at the bottom centre, room for the caption above.
+/// Mostly transparent; the window is click-through.
+pub const WIDTH: f32 = caption::MAX_WIDTH + 2.0 * PAD_X;
+pub const HEIGHT: f32 = PAD_TOP + caption::MAX_HEIGHT + caption::GAP + PILL_FRAME_HEIGHT;
 /// Frames per second while visible.
 pub const FPS: u32 = 30;
 /// Transcription that finishes sooner than this never shows the waiting state (no flicker).
@@ -264,12 +274,63 @@ impl Look {
     }
 }
 
-/// One frame as premultiplied BGRA, top-down rows (what Windows layered windows take): the pill
-/// with its shadow, [`WIDTH`] x [`HEIGHT`] logical pixels. `scale` is the display scale (DPI / 96);
-/// `elapsed` drives the animations.
-pub fn render(phase: Phase, bars: &[f32], elapsed: Duration, scale: f32) -> (u32, u32, Vec<u8>) {
-    let width = (WIDTH * scale).round() as u32;
-    let height = (HEIGHT * scale).round() as u32;
+/// Draws frames: the pill and the caption above it.
+#[derive(Default)]
+pub struct Renderer {
+    captions: Captions,
+}
+
+impl Renderer {
+    /// One frame as premultiplied BGRA, top-down rows (what Windows layered windows take),
+    /// [`WIDTH`] x [`HEIGHT`] logical pixels: the pill at the bottom centre, with `caption` above
+    /// it while there is one. `scale` is the display scale (DPI / 96); `elapsed` (since the
+    /// indicator was shown) and `now` drive the animations.
+    pub fn render(
+        &mut self,
+        phase: Phase,
+        bars: &[f32],
+        elapsed: Duration,
+        scale: f32,
+        caption: &Caption,
+        now: Instant,
+    ) -> (u32, u32, Vec<u8>) {
+        let width = (WIDTH * scale).round() as u32;
+        let height = (HEIGHT * scale).round() as u32;
+        let mut out = vec![0; (width * height * 4) as usize];
+        if !phase.is_shown() {
+            return (width, height, out);
+        }
+        let (pill_width, pill_height, pill) = render_pill(phase, bars, elapsed, scale);
+        let (left, top) = ((width - pill_width) / 2, height - pill_height);
+        let anchor = Anchor {
+            frame: (width, height),
+            center_x: left as f32 + pill_width as f32 / 2.0,
+            pill_top: top as f32 / scale + PAD_TOP,
+            scale,
+        };
+        self.captions.draw(&mut out, caption, anchor, now);
+        // The pill over the caption's shadow: premultiplied "over".
+        for row in 0..pill_height {
+            let from = (row * pill_width * 4) as usize;
+            let to = (((top + row) * width + left) * 4) as usize;
+            let src = &pill[from..from + pill_width as usize * 4];
+            let dst = &mut out[to..to + pill_width as usize * 4];
+            for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0) {
+                let keep = 255 - u16::from(s[3]);
+                for (s, d) in s.iter().zip(d) {
+                    *d = s.saturating_add(((u16::from(*d) * keep + 127) / 255) as u8);
+                }
+            }
+        }
+        (width, height, out)
+    }
+}
+
+/// The pill with its shadow, [`PILL_FRAME_WIDTH`] x [`PILL_FRAME_HEIGHT`] logical pixels, as
+/// premultiplied BGRA.
+fn render_pill(phase: Phase, bars: &[f32], elapsed: Duration, scale: f32) -> (u32, u32, Vec<u8>) {
+    let width = (PILL_FRAME_WIDTH * scale).round() as u32;
+    let height = (PILL_FRAME_HEIGHT * scale).round() as u32;
     let mut out = vec![0; (width * height * 4) as usize];
     let Some(look) = Look::of(phase) else { return (width, height, out) };
     let t = elapsed.as_secs_f32();
@@ -355,13 +416,7 @@ pub fn render(phase: Phase, bars: &[f32], elapsed: Duration, scale: f32) -> (u32
                 continue; // transparent
             }
             if pill > -1.0 {
-                // A soft shadow below and a tighter one at the edge, so the pill floats.
-                let soft = |d: f32, blur: f32| {
-                    let t = ((d + 0.25 * blur) / blur).clamp(0.0, 1.0);
-                    (1.0 - t) * (1.0 - t)
-                };
-                let shadow = 0.32 * soft(capsule(dx2, y, 3.0), 9.0) + 0.2 * soft(capsule(dx2, y, 1.0), 2.0);
-                over(&mut pixel, SHADOW, shadow.min(1.0));
+                over(&mut pixel, SHADOW, shadow(capsule(dx2, y, 3.0), capsule(dx2, y, 1.0)));
             }
             if pill < 0.5 {
                 // One pixel in: the fill (the capsule inset by 1 is 1 nearer).
@@ -428,6 +483,16 @@ fn draw_mark(
     over(pixel, look.accent, cover(distance));
 }
 
+/// How dark the shadow under a shape is, from the distance to the shape moved down by 3 and by 1:
+/// a soft shadow below and a tighter one at the edge, so the shape floats.
+fn shadow(far: f32, near: f32) -> f32 {
+    let soft = |d: f32, blur: f32| {
+        let t = ((d + 0.25 * blur) / blur).clamp(0.0, 1.0);
+        (1.0 - t) * (1.0 - t)
+    };
+    (0.32 * soft(far, 9.0) + 0.2 * soft(near, 2.0)).min(1.0)
+}
+
 /// Signed distance from (x, y) to a rounded rectangle; negative inside.
 fn rounded_rect(x: f32, y: f32, center: (f32, f32), half: (f32, f32), radius: f32) -> f32 {
     let qx = (x - center.0).abs() - (half.0 - radius);
@@ -484,7 +549,7 @@ mod tests {
     }
 
     fn frame(phase: Phase) -> Frame {
-        render(phase, &[0.3; BARS], Duration::from_millis(500), 1.0)
+        render_pill(phase, &[0.3; BARS], Duration::from_millis(500), 1.0)
     }
 
     #[test]
@@ -531,9 +596,12 @@ mod tests {
     #[test]
     fn frames_scale_and_have_rounded_corners() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
-            let frame = render(Phase::Listening(Style::Plain), &[0.5; BARS], Duration::ZERO, scale);
+            let frame = render_pill(Phase::Listening(Style::Plain), &[0.5; BARS], Duration::ZERO, scale);
             let (w, h, pixels) = &frame;
-            assert_eq!((*w, *h), ((WIDTH * scale).round() as u32, (HEIGHT * scale).round() as u32));
+            assert_eq!(
+                (*w, *h),
+                ((PILL_FRAME_WIDTH * scale).round() as u32, (PILL_FRAME_HEIGHT * scale).round() as u32)
+            );
             assert_eq!(pixels.len() as u32, w * h * 4);
             assert_eq!(alpha_at(&frame, 0, 0), 0, "corner is transparent");
             let pill_corner = (((PAD_X + 1.0) * scale) as u32, ((PAD_TOP + 1.0) * scale) as u32);
@@ -550,7 +618,8 @@ mod tests {
     #[test]
     fn louder_means_taller_bars() {
         let lit = |level: f32| {
-            let (w, h, pixels) = render(Phase::Listening(Style::Plain), &[level; BARS], Duration::ZERO, 1.0);
+            let (w, h, pixels) =
+                render_pill(Phase::Listening(Style::Plain), &[level; BARS], Duration::ZERO, 1.0);
             // Count bright pixels in the bar area.
             let left = (PAD_X + FIRST_BAR - 3.0) as u32;
             (0..h)
@@ -566,7 +635,8 @@ mod tests {
     #[test]
     fn bars_are_evenly_spaced_at_any_scale() {
         for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            let (w, h, pixels) = render(Phase::Listening(Style::Plain), &[1.0; BARS], Duration::ZERO, scale);
+            let (w, h, pixels) =
+                render_pill(Phase::Listening(Style::Plain), &[1.0; BARS], Duration::ZERO, scale);
             // Along the middle row, from the first bar on: (start, width) of each bright run.
             let y = h / 2;
             let bright = |x: u32| pixels[((y * w + x) * 4) as usize] > 120;
@@ -626,6 +696,112 @@ mod tests {
             let [r, g, b] = mark_color(&plain);
             assert!(r > b && r > g, "{name}: plain mark is red or amber: {r} {g} {b}");
         }
+    }
+
+    /// The frame with `text` as its caption, shown long enough to have faded in.
+    fn captioned(text: &str, scale: f32) -> Frame {
+        let start = Instant::now();
+        let mut caption = Caption::default();
+        caption.set(text, start);
+        let now = start + Duration::from_secs(1);
+        Renderer::default().render(
+            Phase::Listening(Style::Plain),
+            &[0.3; BARS],
+            ELAPSED,
+            scale,
+            &caption,
+            now,
+        )
+    }
+
+    const ELAPSED: Duration = Duration::from_millis(500);
+
+    /// Rows of the frame (above the pill) with anything drawn in them.
+    fn caption_rows(frame: &Frame, scale: f32) -> Vec<u32> {
+        let pill_top = frame.1 - (PILL_FRAME_HEIGHT * scale).round() as u32;
+        (0..pill_top).filter(|&y| (0..frame.0).any(|x| alpha_at(frame, x, y) > 0)).collect()
+    }
+
+    #[test]
+    fn the_pill_sits_at_the_bottom_centre_of_the_frame() {
+        for scale in [1.0, 1.5, 2.0] {
+            let frame = captioned("", scale);
+            assert_eq!((frame.0, frame.1), ((WIDTH * scale).round() as u32, (HEIGHT * scale).round() as u32));
+            let pill = render_pill(Phase::Listening(Style::Plain), &[0.3; BARS], ELAPSED, scale);
+            let (left, top) = ((frame.0 - pill.0) / 2, frame.1 - pill.1);
+            for y in 0..pill.1 {
+                for x in 0..pill.0 {
+                    let from = ((y * pill.0 + x) * 4) as usize;
+                    let to = (((top + y) * frame.0 + left + x) * 4) as usize;
+                    assert_eq!(pill.2[from..from + 4], frame.2[to..to + 4], "at {scale}x");
+                }
+            }
+            assert!(caption_rows(&frame, scale).is_empty(), "no caption, nothing above the pill");
+        }
+        let hidden =
+            Renderer::default().render(Phase::Hidden, &[], ELAPSED, 1.0, &Caption::default(), Instant::now());
+        assert!(hidden.2.iter().all(|&c| c == 0));
+    }
+
+    #[test]
+    fn the_caption_shows_above_the_pill_and_grows_to_two_lines() {
+        for scale in [1.0, 2.0] {
+            let short = captioned("And so, my fellow Americans", scale);
+            let rows = caption_rows(&short, scale);
+            assert!(!rows.is_empty(), "at {scale}x");
+            let width = |frame: &Frame| {
+                let row = rows[rows.len() / 2];
+                (0..frame.0).filter(|&x| alpha_at(frame, x, row) > 250).count() as f32 / scale
+            };
+            let one_line = width(&short);
+            assert!((60.0..caption::MAX_WIDTH / 1.5).contains(&one_line), "fits short text: {one_line}");
+            // Opaque bubble with light text on it.
+            let row = rows[rows.len() / 2];
+            let bright = (0..short.0).filter(|&x| short.2[((row * short.0 + x) * 4) as usize] > 200).count();
+            assert!(bright > 0, "text is drawn at {scale}x");
+
+            let long =
+                "ask not what your country can do for you, ask what you can do for your country. ".repeat(4);
+            let long = captioned(&long, scale);
+            let long_rows = caption_rows(&long, scale);
+            assert!(width(&long) > caption::MAX_WIDTH * 0.9, "wide as it gets: {}", width(&long));
+            assert!(long_rows.len() as f32 > rows.len() as f32 * 1.3, "two lines");
+            assert_eq!(
+                long_rows.first(),
+                caption_rows(&captioned(&"word ".repeat(400), scale), scale).first(),
+                "never more than two lines"
+            );
+            // A frame is a fixed size whatever the caption.
+            assert_eq!((long.0, long.1), (short.0, short.1));
+        }
+    }
+
+    #[test]
+    fn new_words_and_the_bubble_fade_in() {
+        let start = Instant::now();
+        let at = |caption: &Caption, ms| {
+            let now = start + Duration::from_millis(ms);
+            Renderer::default().render(
+                Phase::Listening(Style::Plain),
+                &[0.3; BARS],
+                ELAPSED,
+                1.0,
+                caption,
+                now,
+            )
+        };
+        let opacity = |frame: &Frame| frame.2.chunks(4).map(|p| u64::from(p[3])).sum::<u64>();
+        // Light, fully opaque pixels: the text.
+        let text = |frame: &Frame| frame.2.chunks(4).filter(|p| p[2] > 200 && p[3] == 255).count();
+
+        let mut caption = Caption::default();
+        caption.set("hello", start);
+        assert!(opacity(&at(&caption, 50)) < opacity(&at(&caption, 1000)), "the bubble fades in");
+        let before = text(&at(&caption, 1000));
+        caption.set("hello world", start + Duration::from_millis(1000));
+        let (fresh, settled) = (text(&at(&caption, 1000)), text(&at(&caption, 2000)));
+        assert!(fresh < settled, "the new word fades in: {fresh} {settled}");
+        assert!(fresh + 5 >= before, "the old one stays: {before} {fresh}");
     }
 
     #[test]

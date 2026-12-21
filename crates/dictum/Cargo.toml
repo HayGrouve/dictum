@@ -11,6 +11,7 @@ anyhow.workspace = true
 crossbeam-channel = "0.5"
 dictum-engine.workspace = true
 dirs = "6"
+fontdue = "0.9"
 log.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

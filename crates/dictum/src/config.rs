@@ -113,6 +113,7 @@ pub struct Config {
     pub voice_commands: bool,
     pub sounds: bool,
     pub indicator: bool,
+    pub live_preview: bool,
     pub microphone: String,
     pub device: DeviceSetting,
     pub model: ModelSetting,
@@ -138,6 +139,7 @@ impl Default for Config {
             voice_commands: false,
             sounds: true,
             indicator: true,
+            live_preview: true,
             microphone: String::new(),
             device: DeviceSetting::Cpu,
             model: ModelSetting::ParakeetV3,
@@ -366,6 +368,10 @@ sounds = true
 
 # A small bar at the bottom of the screen while Dictum listens (with live levels) and transcribes.
 indicator = true
+
+# Above the indicator, the words recognised so far, updated at each short pause while you speak.
+# The text goes into the app only when you finish, as always.
+live_preview = true
 
 # Microphone to use: empty for the system default, or part of the device name.
 microphone = ""

@@ -1,6 +1,6 @@
 //! The on-screen dictation indicator: a borderless, click-through panel that never takes focus,
 //! shown at the bottom of the screen the user is working on. Lives on the main thread; other
-//! threads send it the phase and feed the level meter.
+//! threads send it the phase and feed the level meter and the caption.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +22,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-use crate::indicator::{self, FPS, HEIGHT, Meter, PAD_BOTTOM, Phase, Timeline, WIDTH};
+use crate::indicator::{Caption, FPS, HEIGHT, Meter, PAD_BOTTOM, Phase, Renderer, Timeline, WIDTH};
 
 /// Gap between the indicator and the bottom of the visible area (above the Dock), points.
 const MARGIN: f64 = 20.0;
@@ -31,6 +31,8 @@ struct Indicator {
     panel: Retained<NSPanel>,
     view: Retained<NSImageView>,
     meter: Arc<Mutex<Meter>>,
+    caption: Arc<Mutex<Caption>>,
+    renderer: Renderer,
     timeline: Timeline,
     scale: f32,
 }
@@ -43,7 +45,7 @@ thread_local! {
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Creates the (hidden) indicator panel.
-pub fn create(mtm: MainThreadMarker, meter: Arc<Mutex<Meter>>) -> Result<()> {
+pub fn create(mtm: MainThreadMarker, meter: Arc<Mutex<Meter>>, caption: Arc<Mutex<Caption>>) -> Result<()> {
     let size = NSSize::new(f64::from(WIDTH), f64::from(HEIGHT));
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -70,8 +72,15 @@ pub fn create(mtm: MainThreadMarker, meter: Arc<Mutex<Meter>>) -> Result<()> {
     view.setImageScaling(NSImageScaling::ScaleAxesIndependently);
     panel.setContentView(Some(&view));
     INDICATOR.with(|i| {
-        *i.borrow_mut() =
-            Some(Indicator { panel, view, meter, timeline: Timeline::new(Instant::now()), scale: 2.0 })
+        *i.borrow_mut() = Some(Indicator {
+            panel,
+            view,
+            meter,
+            caption,
+            renderer: Renderer::default(),
+            timeline: Timeline::new(Instant::now()),
+            scale: 2.0,
+        })
     });
     Ok(())
 }
@@ -133,8 +142,8 @@ fn schedule(generation: u64) {
 
 fn draw() {
     INDICATOR.with(|i| {
-        let i = i.borrow();
-        let Some(ind) = i.as_ref() else { return };
+        let mut i = i.borrow_mut();
+        let Some(ind) = i.as_mut() else { return };
         let now = Instant::now();
         let phase = ind.timeline.drawn(now);
         if phase == Phase::Hidden {
@@ -145,7 +154,9 @@ fn draw() {
             meter.tick();
             meter.bars()
         };
-        let (width, height, pixels) = indicator::render(phase, &bars, ind.timeline.shown_for(now), ind.scale);
+        let caption = ind.caption.lock().unwrap().clone();
+        let (width, height, pixels) =
+            ind.renderer.render(phase, &bars, ind.timeline.shown_for(now), ind.scale, &caption, now);
         match image(width, height, &pixels) {
             Ok(image) => ind.view.setImage(Some(&image)),
             Err(e) => log::warn!("{e:#}"),
