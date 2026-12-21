@@ -39,7 +39,7 @@ use super::paste::{Gate, RESTORE_MARGIN, SNAPSHOT_DELAY, SnapshotTicket, Tickets
 use crate::app::{Command, spawn};
 use crate::config::{Bindings, InsertMethod};
 use crate::hotkey::Machine;
-use crate::indicator::{Meter, Phase};
+use crate::indicator::{Caption, Meter, Phase};
 use crate::paths::Paths;
 use crate::ui::{Cue, Status};
 
@@ -56,6 +56,7 @@ struct Shared {
     /// Why Dictum can't work right now (missing permission); overrides the status.
     blocked: Mutex<Option<String>>,
     meter: Arc<Mutex<Meter>>,
+    caption: Arc<Mutex<Caption>>,
 }
 
 /// Runs `f` on the main thread soon.
@@ -85,6 +86,16 @@ impl Ui {
                 indicator::set_phase(phase, fresh_wait);
             }
         });
+    }
+
+    /// The text so far, shown above the indicator while there is any.
+    pub fn set_caption(&self, text: &str) {
+        if self.shared.indicator {
+            let mut caption = self.shared.caption.lock().unwrap();
+            if caption.text() != text {
+                caption.set(text, std::time::Instant::now());
+            }
+        }
     }
 
     /// Microphone samples for the indicator's level bars.
@@ -189,8 +200,9 @@ pub fn create_ui(sounds: bool, show_indicator: bool) -> Result<Ui> {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let meter = Arc::new(Mutex::new(Meter::default()));
+    let caption = Arc::new(Mutex::new(Caption::default()));
     let indicator = show_indicator
-        && match indicator::create(mtm, meter.clone()) {
+        && match indicator::create(mtm, meter.clone(), caption.clone()) {
             Ok(()) => true,
             Err(e) => {
                 log::warn!("{e:#}");
@@ -204,6 +216,7 @@ pub fn create_ui(sounds: bool, show_indicator: bool) -> Result<Ui> {
             status: Mutex::new((Status::Loading, "Dictum".into())),
             blocked: Mutex::new(None),
             meter,
+            caption,
         }),
     })
 }

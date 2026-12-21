@@ -9,6 +9,8 @@
 //! a mid-grey and a light background, enlarged 3x. In each band the pills are in rows
 //! (listening, hands-free, waiting) and columns (plain 1x, polish 1x, plain 2x, polish 2x); below
 //! them the tray icons in the order of `Status::ALL`, each at 16, 20, 24 and 32 px.
+//! `captions.png` shows whole frames with captions (short, two lines, cut, Cyrillic; while
+//! listening and while waiting) on the same backgrounds, at 1x and 2x.
 //!
 //! `cargo test -p dictum --release render_time -- --ignored --nocapture` times a frame.
 
@@ -16,7 +18,10 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::{BARS, HEIGHT, Phase, PhaseOf, WIDTH, render};
+use super::{
+    BARS, Caption, PILL_FRAME_HEIGHT as PILL_HEIGHT, PILL_FRAME_WIDTH as PILL_WIDTH, Phase, PhaseOf,
+    Renderer, render_pill as render,
+};
 use crate::hotkey::Style;
 use crate::icons;
 use crate::ui::Status;
@@ -32,6 +37,22 @@ const SCALES: [f32; 2] = [1.0, 2.0];
 const TRAY_SIZES: [u32; 4] = [16, 20, 24, 32];
 const BACKGROUNDS: [[u8; 3]; 3] = [[0x1f, 0x1f, 0x1f], [0x80, 0x80, 0x80], [0xf3, 0xf3, 0xf3]];
 const ENLARGE: u32 = 3;
+/// Captions as they come in: a phrase, two lines' worth, more than fits, another script.
+const CAPTIONS: [(&str, &str); 4] = [
+    ("short", "And so, my fellow Americans,"),
+    (
+        "two-lines",
+        "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for \
+         your country.",
+    ),
+    (
+        "cut",
+        "We choose to go to the Moon in this decade and do the other things, not because they are easy, \
+         but because they are hard, because that goal will serve to organize and measure the best of our \
+         energies and skills.",
+    ),
+    ("cyrillic", "Здравейте, това е тест на диктовката на български език."),
+];
 
 #[test]
 #[ignore = "writes PNG files to $DICTUM_PREVIEW_DIR"]
@@ -61,6 +82,15 @@ fn write_previews() {
         }
     }
 
+    let captions = caption_sheet();
+    write_png(&dir.join("captions.png"), captions.width, captions.height, &captions.pixels);
+    for (name, text) in CAPTIONS {
+        for scale in SCALES {
+            let (w, h, bgra) = captioned(Phase::Listening(Style::Plain), text, scale);
+            write_png(&dir.join(format!("caption-{name}@{scale}x.png")), w, h, &unpremultiply(&bgra));
+        }
+    }
+
     let sheet = contact_sheet();
     let enlarged = sheet.enlarged(ENLARGE);
     write_png(&dir.join("contact-sheet.png"), enlarged.width, enlarged.height, &enlarged.pixels);
@@ -71,18 +101,68 @@ fn write_previews() {
 fn render_time() {
     for scale in [1.0, 1.5, 2.0] {
         for phase in [Phase::Listening(Style::Plain), Phase::Transcribing(Style::Polish)] {
-            let runs = 2000;
+            // A whole frame with a two-line caption, as while dictating.
+            let start = Instant::now();
+            let mut caption = Caption::default();
+            caption.set(CAPTIONS[1].1, start);
+            let mut renderer = Renderer::default();
+            let runs = 1000;
             let started = Instant::now();
             for frame in 0..runs {
                 let elapsed = Duration::from_millis(frame * 33);
-                let (w, h, pixels) = render(black_box(phase), black_box(&SPEECH), elapsed, black_box(scale));
-                // The middle of the pill, so the frame can't be skipped.
+                let now = start + elapsed;
+                let (w, h, pixels) = renderer.render(
+                    black_box(phase),
+                    black_box(&SPEECH),
+                    elapsed,
+                    black_box(scale),
+                    &caption,
+                    now,
+                );
+                // The middle of the frame, so it can't be skipped.
                 black_box(pixels[((h / 2 * w + w / 2) * 4) as usize]);
             }
             let micros = started.elapsed().as_secs_f64() * 1e6 / runs as f64;
-            println!("{phase:?} at {scale}x: {micros:.0} µs per frame");
+            println!("{phase:?} at {scale}x: {micros:.0} µs per frame (captioned)");
         }
     }
+}
+
+/// A whole frame with `text` as its caption, faded in.
+fn captioned(phase: Phase, text: &str, scale: f32) -> (u32, u32, Vec<u8>) {
+    let start = Instant::now();
+    let mut caption = Caption::default();
+    caption.set(text, start);
+    Renderer::default().render(phase, &SPEECH, ELAPSED, scale, &caption, start + Duration::from_secs(1))
+}
+
+/// Each caption while listening (plain) and while waiting (polish), at 1x then 2x, on each
+/// background; not enlarged, so 2x shows what a high-DPI screen does.
+fn caption_sheet() -> Canvas {
+    const MARGIN: u32 = 8;
+    let frames: Vec<_> = SCALES
+        .into_iter()
+        .flat_map(|scale| {
+            CAPTIONS.into_iter().flat_map(move |(_, text)| {
+                [Phase::Listening(Style::Plain), Phase::Transcribing(Style::Polish)]
+                    .map(|phase| captioned(phase, text, scale))
+            })
+        })
+        .collect();
+    let width = 2 * MARGIN + frames.iter().map(|f| f.0).max().unwrap();
+    let band = MARGIN + frames.iter().map(|f| f.1 + MARGIN).sum::<u32>();
+    let mut sheet = Canvas::new(width, band * BACKGROUNDS.len() as u32);
+    for (i, background) in BACKGROUNDS.into_iter().enumerate() {
+        let mut y = i as u32 * band;
+        sheet.fill((0, y), (width, band), background);
+        y += MARGIN;
+        for (w, h, bgra) in &frames {
+            let rgba: Vec<u8> = bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+            sheet.draw((MARGIN, y), (*w, *h), &rgba, true);
+            y += h + MARGIN;
+        }
+    }
+    sheet
 }
 
 fn status_name(status: Status) -> String {
@@ -154,9 +234,9 @@ impl Canvas {
 fn contact_sheet() -> Canvas {
     const MARGIN: u32 = 8;
     const GAP: u32 = 6;
-    let h1 = HEIGHT as u32;
+    let h1 = PILL_HEIGHT as u32;
     let columns = [(Style::Plain, 1.0), (Style::Polish, 1.0), (Style::Plain, 2.0), (Style::Polish, 2.0)];
-    let column_width = |scale: f32| (WIDTH * scale).round() as u32;
+    let column_width = |scale: f32| (PILL_WIDTH * scale).round() as u32;
     let row_height = h1 * 2;
     let pills_width: u32 = columns.iter().map(|&(_, s)| column_width(s) + GAP).sum::<u32>() - GAP;
     let tray_width = Status::ALL.len() as u32 * (TRAY_SIZES.iter().map(|s| s + 4).sum::<u32>() + 10) - 14;

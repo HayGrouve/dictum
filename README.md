@@ -63,6 +63,12 @@ rewrites the text; if polishing isn't set up (no API key), it stays red, as the 
 what gets inserted. It never takes focus and clicks pass through it. Turn it off with
 `indicator = false` or in *Settings…*.
 
+Above the bar, a caption shows the words recognised so far, updated each time you pause briefly
+(new words fade in; earlier ones can still change as more context comes in). It shows the last
+two lines and stays until the text is in. The text itself still goes into the app only when you
+finish, so nothing in the app changes under you. Turn the caption off with
+`live_preview = false`.
+
 An icon in the tray (Windows) or menu bar (macOS) shows the state (grey = ready, red =
 listening, violet with a white sparkle = listening for a polished prompt, amber = transcribing,
 amber with a violet sparkle = finishing a polished prompt, blue = loading, dark red with "!" =

@@ -1,6 +1,6 @@
 //! The on-screen dictation indicator: a layered, click-through window that never takes focus,
 //! shown at the bottom of the screen the user is working on. Lives on the main thread; other
-//! threads post the phase to it and feed the level meter.
+//! threads post the phase to it and feed the level meter and the caption.
 
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::wide;
-use crate::indicator::{self, FPS, Meter, PAD_BOTTOM, Phase, Timeline};
+use crate::indicator::{Caption, FPS, Meter, PAD_BOTTOM, Phase, Renderer, Timeline};
 
 /// Posted with the new phase in `wparam` ([`Phase::code`]) and whether it is a fresh wait
 /// (`indicator::Timeline::set`) in `lparam`.
@@ -85,6 +85,8 @@ impl Drop for Surface {
 struct Indicator {
     hwnd: HWND,
     meter: Arc<Mutex<Meter>>,
+    caption: Arc<Mutex<Caption>>,
+    renderer: Renderer,
     timeline: Timeline,
     /// Bottom-centre anchor on the chosen monitor (physical px) and its scale.
     anchor: (i32, i32),
@@ -97,7 +99,7 @@ thread_local! {
 }
 
 /// Creates the (hidden) indicator window on the calling thread, which must pump messages.
-pub fn create(meter: Arc<Mutex<Meter>>) -> Result<HWND> {
+pub fn create(meter: Arc<Mutex<Meter>>, caption: Arc<Mutex<Caption>>) -> Result<HWND> {
     let class = wide("DictumIndicator");
     let hwnd = unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
@@ -130,6 +132,8 @@ pub fn create(meter: Arc<Mutex<Meter>>) -> Result<HWND> {
         *i.borrow_mut() = Some(Indicator {
             hwnd,
             meter,
+            caption,
+            renderer: Renderer::default(),
             timeline: Timeline::new(Instant::now()),
             anchor: (0, 0),
             scale: 1.0,
@@ -218,12 +222,9 @@ fn draw() {
             meter.tick();
             meter.bars()
         };
-        Some((
-            ind.hwnd,
-            indicator::render(phase, &bars, ind.timeline.shown_for(now), ind.scale),
-            ind.anchor,
-            ind.surface.take(),
-        ))
+        let caption = ind.caption.lock().unwrap().clone();
+        let frame = ind.renderer.render(phase, &bars, ind.timeline.shown_for(now), ind.scale, &caption, now);
+        Some((ind.hwnd, frame, ind.anchor, ind.surface.take()))
     }) else {
         return;
     };

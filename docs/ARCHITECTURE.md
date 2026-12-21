@@ -56,6 +56,10 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   transcribes the two parts rejoined. `Finish` carries the release `Instant`: `Done.latency` is
   release → text ready (after a missed key-up, from when the key was first seen up, at most one
   ~100 ms poll after the real release), and the output log says whether a speculation was reused.
+  With a `Preview` (`live_preview`, and the indicator on), the worker also reports each
+  dictation's text so far, processed as it would be inserted: after every speculation (earlier
+  segments plus that transcript), every early segment, and the final text. That is all the
+  live caption is; it costs no extra transcription, so it updates at pauses, not word by word.
 - **`polish.rs`** — the optional second hotkey's rewrite: the Messages API called with `ureq`
   (Claude Haiku, thinking off, `temperature: 0`), instructions for clean coding prompts, and checks
   that reject empty, runaway, or duplicated answers. `Polisher::start` runs a request on its own thread; the worker starts
@@ -72,7 +76,10 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   doing (`Activity`: loading, error, the recording and the queue of dictations whose text isn't
   in yet, each with the style its text will really get (`shown`: plain if the polisher is
   unavailable)), and whether the wait shown is for the recording that just ended (only then
-  does the indicator hold the recording for 150 ms, so a quick result doesn't flash).
+  does the indicator hold the recording for 150 ms, so a quick result doesn't flash). It keeps
+  the latest preview of each dictation still recording or pending, by session, and the caption
+  is the one of the dictation the indicator shows, so a late result of an earlier dictation never
+  shows over the current recording.
   `app.rs`'s `Board` keeps one and shows it.
 - **`app.rs`** — thread wiring, model download/load, status board → tray, safety nets (missed
   key-up watchdog, max recording length, accidental taps < 250 ms). The controller asks the
@@ -118,14 +125,19 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   restarts the app. Which fields it has and what they do come from `settings.rs`; the dialog only
   places them, through an exhaustive `match`, so a field it doesn't place fails to compile.
   The dictation indicator is a layered `WS_EX_NOACTIVATE | WS_EX_TRANSPARENT` topmost window on
-  the monitor of the foreground window. The board posts it the phase, and the controller feeds
-  mic chunks into a shared level meter. A 30 fps timer runs only while it is visible. Frames are
-  drawn in software by `indicator.rs` (platform independent, anti-aliased via signed distance
-  fields, with the pill's shadow inside the frame) and handed to `UpdateLayeredWindow`.
+  the monitor of the foreground window. The board posts it the phase and sets the shared
+  `Caption`, and the controller feeds mic chunks into a shared level meter. A 30 fps timer runs
+  only while it is visible. Frames are drawn in software by `indicator.rs`'s `Renderer`
+  (platform independent, anti-aliased via signed distance fields, with the shadows inside the
+  frame) and handed to `UpdateLayeredWindow`. A frame is the pill at the bottom centre with room
+  above it for the caption (`indicator/caption.rs`): the text so far, wrapped with `fontdue` in
+  the bundled Inter, its last two lines in a bubble of the pill's material, new or changed text
+  fading in. The caption is drawn once per text and scale and then copied into each frame.
+  Frames are a fixed size, mostly transparent, so the platforms never resize the window.
   `indicator::Timeline` (shared with macOS) decides what to draw when; the tray icons come from
   `icons.rs` (also built into `build.rs` for the app icon, so it and `ui.rs` use nothing else of
   the crate). `DICTUM_PREVIEW_DIR=… cargo test -p dictum write_previews -- --ignored` renders
-  every indicator phase and tray icon to PNGs, with a contact sheet.
+  every indicator phase and tray icon to PNGs, with a contact sheet, plus captioned frames.
 
 - **`platform/macos/`** — same surface as `platform/windows/`:
   - `tap.rs`: a `CGEventTap` (`kCGEventKeyDown/KeyUp/FlagsChanged`) on its own `CFRunLoop`

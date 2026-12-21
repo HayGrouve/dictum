@@ -40,7 +40,7 @@ use super::paste::{Gate, RESTORE_MARGIN, SNAPSHOT_DELAY, SnapshotTicket, Tickets
 use crate::app::{Command, spawn};
 use crate::config::{Bindings, InsertMethod};
 use crate::hotkey::Machine;
-use crate::indicator::{Meter, Phase};
+use crate::indicator::{Caption, Meter, Phase};
 use crate::paths::Paths;
 use crate::ui::{Cue, Status};
 
@@ -61,6 +61,7 @@ struct Shared {
     sounds: bool,
     status: Mutex<(Status, String)>,
     meter: Arc<Mutex<Meter>>,
+    caption: Arc<Mutex<Caption>>,
 }
 
 impl Ui {
@@ -76,6 +77,16 @@ impl Ui {
         if self.indicator != 0 {
             let (wparam, lparam) = (phase.code(), LPARAM::from(fresh_wait));
             unsafe { PostMessageW(self.indicator as HWND, indicator::WM_PHASE, wparam, lparam) };
+        }
+    }
+
+    /// The text so far, shown above the indicator while there is any.
+    pub fn set_caption(&self, text: &str) {
+        if self.indicator != 0 {
+            let mut caption = self.shared.caption.lock().unwrap();
+            if caption.text() != text {
+                caption.set(text, std::time::Instant::now());
+            }
         }
     }
 
@@ -150,8 +161,9 @@ pub fn single_instance() -> Option<InstanceGuard> {
 pub fn create_ui(sounds: bool, show_indicator: bool) -> Result<Ui> {
     let hwnd = create_message_window()?;
     let meter = Arc::new(Mutex::new(Meter::default()));
+    let caption = Arc::new(Mutex::new(Caption::default()));
     let indicator = if show_indicator {
-        match indicator::create(meter.clone()) {
+        match indicator::create(meter.clone(), caption.clone()) {
             Ok(hwnd) => hwnd as usize,
             Err(e) => {
                 log::warn!("{e:#}");
@@ -164,7 +176,12 @@ pub fn create_ui(sounds: bool, show_indicator: bool) -> Result<Ui> {
     Ok(Ui {
         hwnd: hwnd as usize,
         indicator,
-        shared: Arc::new(Shared { sounds, status: Mutex::new((Status::Loading, "Dictum".into())), meter }),
+        shared: Arc::new(Shared {
+            sounds,
+            status: Mutex::new((Status::Loading, "Dictum".into())),
+            meter,
+            caption,
+        }),
     })
 }
 

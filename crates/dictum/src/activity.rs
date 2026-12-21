@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 use crate::hotkey::Style;
 use crate::indicator::Phase;
+use crate::pipeline::SessionId;
 use crate::ui::Status;
 
 /// What a dictation's text will become, as the tray and the indicator show it: the polish
@@ -25,12 +26,16 @@ pub struct Activity {
     pub error: Option<String>,
     /// The recording under way.
     pub recording: Option<Style>,
+    /// The session of the recording under way (or of the last one).
+    pub session: SessionId,
     pub hands_free: bool,
     /// Stopped dictations whose text is not inserted yet, in order: the first is the one being
     /// finished (transcribed, polished, inserted).
-    pending: VecDeque<Style>,
+    pending: VecDeque<(SessionId, Style)>,
     /// The first pending dictation is the recording that just ended, with nothing before it.
     fresh: bool,
+    /// The latest text so far of each dictation that is recording or pending.
+    previews: Vec<(SessionId, String)>,
 }
 
 /// What [`Activity::view`] shows.
@@ -41,6 +46,8 @@ pub struct View {
     pub phase: Phase,
     /// The wait shown is for the recording that just ended (see `indicator::Timeline::set`).
     pub fresh_wait: bool,
+    /// The text so far of the dictation the indicator shows; empty for none.
+    pub caption: String,
 }
 
 impl Activity {
@@ -53,7 +60,7 @@ impl Activity {
     pub fn stopped(&mut self, style: Style) {
         self.recording = None;
         self.hands_free = false;
-        self.pending.push_back(style);
+        self.pending.push_back((self.session, style));
         self.fresh = self.pending.len() == 1;
     }
 
@@ -62,29 +69,59 @@ impl Activity {
         self.recording = None;
         self.hands_free = false;
         self.fresh = false;
+        self.forget_preview();
     }
 
     /// Undoes [`Self::stopped`]: no text will come for that recording after all.
     pub fn unqueue_last(&mut self) {
         self.pending.pop_back();
         self.fresh = false;
+        self.forget_preview();
     }
 
     /// The first pending dictation's text is in (or there was none).
     pub fn finished(&mut self) {
         self.pending.pop_front();
         self.fresh = false;
+        self.forget_preview();
+    }
+
+    /// A dictation's text so far; ignored once it is neither recording nor pending.
+    pub fn previewed(&mut self, session: SessionId, text: &str) {
+        if !self.is_live(session) {
+            return;
+        }
+        match self.previews.iter_mut().find(|(s, _)| *s == session) {
+            Some((_, preview)) => text.clone_into(preview),
+            None => self.previews.push((session, text.to_owned())),
+        }
+    }
+
+    fn is_live(&self, session: SessionId) -> bool {
+        (self.recording.is_some() && session == self.session)
+            || self.pending.iter().any(|&(s, _)| s == session)
+    }
+
+    /// Drops the previews of dictations that are over.
+    fn forget_preview(&mut self) {
+        let previews = std::mem::take(&mut self.previews);
+        self.previews = previews.into_iter().filter(|&(session, _)| self.is_live(session)).collect();
     }
 
     /// The tray icon, its tooltip and the indicator's phase. `hotkey` names the hotkeys for the
     /// idle tooltip. A recording outranks waiting for an earlier one's text.
     pub fn view(&self, hotkey: &str) -> View {
-        let phase = match (self.recording, self.pending.front()) {
-            (Some(style), _) if self.hands_free => Phase::HandsFree(style),
-            (Some(style), _) => Phase::Listening(style),
-            (None, Some(&style)) => Phase::Transcribing(style),
-            (None, None) => Phase::Hidden,
+        let (phase, shown) = match (self.recording, self.pending.front()) {
+            (Some(style), _) if self.hands_free => (Phase::HandsFree(style), Some(self.session)),
+            (Some(style), _) => (Phase::Listening(style), Some(self.session)),
+            (None, Some(&(session, style))) => (Phase::Transcribing(style), Some(session)),
+            (None, None) => (Phase::Hidden, None),
         };
+        let caption = self
+            .previews
+            .iter()
+            .find(|&&(session, _)| Some(session) == shown)
+            .map_or_else(String::new, |(_, text)| text.clone());
         let polished = |style| if style == Style::Polish { " (polished prompt)" } else { "" };
         let by_style = |style, plain, polish| if style == Style::Polish { polish } else { plain };
         let (status, tooltip) = if let Some(error) = &self.error {
@@ -104,7 +141,7 @@ impl Activity {
                 Phase::Hidden => (Status::Ready, format!("Dictum: hold {hotkey} to dictate")),
             }
         };
-        View { status, tooltip, phase, fresh_wait: self.fresh }
+        View { status, tooltip, phase, fresh_wait: self.fresh, caption }
     }
 }
 
@@ -168,6 +205,7 @@ mod tests {
                 tooltip: "Dictum: transcribing (polished prompt)…".into(),
                 phase: Phase::Transcribing(Style::Polish),
                 fresh_wait: true,
+                caption: String::new(),
             }
         );
         activity.finished();
@@ -187,6 +225,38 @@ mod tests {
         activity.finished();
         assert_eq!(view(&activity).2, Phase::Transcribing(Style::Plain));
         assert!(!activity.view("fn").fresh_wait);
+    }
+
+    #[test]
+    fn the_caption_follows_the_dictation_on_screen() {
+        let caption = |activity: &Activity| activity.view("fn").caption;
+        let mut activity = Activity { recording: Some(Style::Plain), session: 1, ..Default::default() };
+        activity.previewed(1, "And so");
+        assert_eq!(caption(&activity), "And so");
+        activity.previewed(1, "And so, my fellow");
+        assert_eq!(caption(&activity), "And so, my fellow");
+        // Released: the text so far stays while the rest is transcribed, then goes with it.
+        activity.stopped(Style::Plain);
+        assert_eq!(caption(&activity), "And so, my fellow");
+        activity.previewed(1, "And so, my fellow Americans.");
+        assert_eq!(caption(&activity), "And so, my fellow Americans.");
+
+        // Dictation 2 starts while 1's text is awaited: 1's caption isn't 2's.
+        activity.recording = Some(Style::Polish);
+        activity.session = 2;
+        assert_eq!(caption(&activity), "");
+        activity.previewed(2, "ask not");
+        assert_eq!(caption(&activity), "ask not");
+        activity.previewed(1, "And so, my fellow Americans, ask");
+        assert_eq!(caption(&activity), "ask not", "1 finishing doesn't show over 2");
+        activity.finished();
+        activity.previewed(1, "late");
+        assert_eq!(caption(&activity), "ask not", "1 is over");
+        activity.discarded();
+        assert_eq!(caption(&activity), "");
+        assert_eq!(activity.view("fn").phase, Phase::Hidden);
+        activity.previewed(2, "too late");
+        assert!(activity.previews.is_empty(), "nothing kept for a cancelled dictation");
     }
 
     #[test]
