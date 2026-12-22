@@ -4,9 +4,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
+// Not covered by ureq's semver promises; Cargo.lock pins the version we build with.
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
 
 pub struct ModelFile {
     pub name: &'static str,
@@ -23,10 +29,12 @@ pub struct ModelSpec {
 
 /// Parakeet TDT 0.6B v3 (25 European languages, punctuation + capitalisation): int8 encoder
 /// paired with the full-precision FP32 decoder/joint for noticeably lower WER on spontaneous
-/// and accented speech. Pinned to an exact repository revision so checksums never drift.
+/// and accented speech. Pinned to an exact repository revision so checksums never drift; a
+/// revision can disappear when the repository's history is rewritten, so CI checks that every URL
+/// still resolves (`manifest_urls_resolve`).
 pub const PARAKEET_TDT_V3_INT8: ModelSpec = ModelSpec {
     id: "parakeet-tdt-0.6b-v3-int8",
-    base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce",
+    base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273",
     files: &[
         ModelFile {
             name: "vocab.txt",
@@ -50,7 +58,7 @@ pub const PARAKEET_TDT_V3_INT8: ModelSpec = ModelSpec {
 /// the FP32 decoder/joint. Lower English WER and smaller decoder than v3 for English-only users.
 pub const PARAKEET_TDT_V2_INT8: ModelSpec = ModelSpec {
     id: "parakeet-tdt-0.6b-v2-int8",
-    base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/0bbb45a3365852604aef28b538a8f066f4ccaa85",
+    base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/5ac8d5d6b28c87dea37b33896e08e89bf2d352cb",
     files: &[
         ModelFile {
             name: "vocab.txt",
@@ -95,6 +103,7 @@ impl ModelSpec {
         mut progress: impl FnMut(u64, u64),
     ) -> Result<()> {
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+        let agent = agent();
         let total = self.total_size();
         let mut done = 0;
         for file in self.files {
@@ -105,7 +114,7 @@ impl ModelSpec {
                 continue;
             }
             let url = format!("{}/{}", self.base_url, file.name);
-            download_file(&url, &target, file, cancel, |n| progress(done + n, total))
+            download_file(&agent, &url, &target, file, cancel, |n| progress(done + n, total))
                 .with_context(|| format!("failed to download {}", file.name))?;
             done += file.size;
         }
@@ -114,6 +123,7 @@ impl ModelSpec {
 }
 
 fn download_file(
+    agent: &ureq::Agent,
     url: &str,
     target: &Path,
     file: &ModelFile,
@@ -125,13 +135,21 @@ fn download_file(
     let mut have = 0u64;
     if let Ok(mut existing) = File::open(&part) {
         have = io::copy(&mut existing, &mut HashWriter(&mut hasher))?;
-        if have > file.size {
-            have = 0;
-            hasher = Sha256::new();
+    }
+    if have >= file.size {
+        // Everything is there already (the last run ended before the file was moved into place):
+        // there is nothing left to ask the server for, which would answer 416 for ever.
+        if have == file.size && hex(&hasher.finalize_reset()) == file.sha256 {
+            progress(have);
+            return move_into_place(&part, target);
         }
+        log::warn!("the partial download of {} is damaged; starting it over", file.name);
+        fs::remove_file(&part).with_context(|| format!("failed to remove {}", part.display()))?;
+        have = 0;
+        hasher = Sha256::new();
     }
 
-    let mut request = agent().get(url);
+    let mut request = agent.get(url);
     if have > 0 {
         request = request.header("Range", format!("bytes={have}-"));
     }
@@ -178,8 +196,11 @@ fn download_file(
             file.sha256
         );
     }
-    fs::rename(&part, target).with_context(|| format!("failed to move {}", part.display()))?;
-    Ok(())
+    move_into_place(&part, target)
+}
+
+fn move_into_place(part: &Path, target: &Path) -> Result<()> {
+    fs::rename(part, target).with_context(|| format!("failed to move {}", part.display()))
 }
 
 /// Fetches a small resource (at most `limit` bytes) over HTTPS with the OS certificate store.
@@ -193,8 +214,19 @@ pub fn http_get(url: &str, accept: &str, limit: u64) -> Result<Vec<u8>> {
     Ok(response.body_mut().with_config().limit(limit).read_to_vec()?)
 }
 
-/// An HTTP agent using the OS TLS stack and certificate store on Windows and macOS.
+/// Finding the server, and then connecting to it (TLS handshake included), may each take this long.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// A connection on which nothing arrives (or can be sent) for this long is dead. There is no
+/// limit on the whole transfer: a slow download goes on as long as it makes progress.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An HTTP agent using the OS TLS stack and certificate store on Windows and macOS. Every request
+/// fails once its connection stalls, see [`IDLE_TIMEOUT`].
 pub fn agent() -> ureq::Agent {
+    agent_with(IDLE_TIMEOUT)
+}
+
+fn agent_with(idle: Duration) -> ureq::Agent {
     #[cfg(any(windows, target_os = "macos"))]
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
@@ -202,11 +234,71 @@ pub fn agent() -> ureq::Agent {
         .build();
     #[cfg(not(any(windows, target_os = "macos")))]
     let tls = ureq::tls::TlsConfig::default();
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .tls_config(tls)
-        .timeout_connect(Some(std::time::Duration::from_secs(20)))
-        .build()
-        .new_agent()
+        .timeout_resolve(Some(CONNECT_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        DefaultConnector::new().chain(IdleLimit(idle)),
+        DefaultResolver::default(),
+    )
+}
+
+/// Limits how long a connection may stay silent. ureq's own timeouts are for a whole phase of a
+/// request ("receive the body"), which would cut off slow downloads.
+#[derive(Debug)]
+struct IdleLimit(Duration);
+
+impl<In: Transport> Connector<In> for IdleLimit {
+    type Out = IdleLimited<In>;
+
+    fn connect(
+        &self,
+        _details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(|inner| IdleLimited { inner, idle: self.0 }))
+    }
+}
+
+#[derive(Debug)]
+struct IdleLimited<T> {
+    inner: T,
+    idle: Duration,
+}
+
+impl<T> IdleLimited<T> {
+    /// The request's own timeout if it comes first, else the idle one.
+    fn limit(&self, mut timeout: NextTimeout) -> NextTimeout {
+        timeout.after = timeout.after.min(self.idle.into());
+        timeout
+    }
+}
+
+impl<T: Transport> Transport for IdleLimited<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        let timeout = self.limit(timeout);
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let timeout = self.limit(timeout);
+        self.inner.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
 }
 
 struct HashWriter<'a>(&'a mut Sha256);
@@ -249,5 +341,182 @@ mod tests {
     #[test]
     fn hex_encodes() {
         assert_eq!(hex(&[0x00, 0xab, 0xff]), "00abff");
+    }
+
+    /// Every file is still where the manifest says, with the size (and, for the big ones, the
+    /// SHA-256) it says. CI caches the model, so nothing else there would notice a dead URL.
+    #[test]
+    #[ignore = "asks Hugging Face about every model file"]
+    fn manifest_urls_resolve() {
+        let mut problems = Vec::new();
+        for spec in [&PARAKEET_TDT_V3_INT8, &PARAKEET_TDT_V2_INT8] {
+            for file in spec.files {
+                let url = format!("{}/{}", spec.base_url, file.name);
+                let result = (0..3).fold(Err("not tried".into()), |result: Result<(), String>, attempt| {
+                    if result.is_ok() {
+                        return result;
+                    }
+                    std::thread::sleep(Duration::from_secs(5 * attempt));
+                    head(&url, file)
+                });
+                match result {
+                    Ok(()) => println!("ok: {url} ({} bytes)", file.size),
+                    Err(e) => problems.push(format!("{url}: {e}")),
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    fn head(url: &str, file: &ModelFile) -> Result<(), String> {
+        // The first answer (a redirect to the storage) names the size and the content's hash.
+        let response = agent()
+            .head(url)
+            .config()
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .build()
+            .call()
+            .map_err(|e| e.to_string())?;
+        let header = |name: &str| {
+            response.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string()
+        };
+        if header("x-linked-size") != file.size.to_string() {
+            return Err(format!("size {:?}, expected {}", header("x-linked-size"), file.size));
+        }
+        // Small files are plain git blobs, whose tag is not a SHA-256.
+        let etag = header("x-linked-etag").trim_matches('"').to_string();
+        if etag.len() == 64 && etag != file.sha256 {
+            return Err(format!("sha256 {etag}, expected {}", file.sha256));
+        }
+        // And the storage has it.
+        let response = agent().head(url).call().map_err(|e| e.to_string())?;
+        let length = response.headers().get("content-length").and_then(|v| v.to_str().ok());
+        if length != Some(file.size.to_string().as_str()) {
+            return Err(format!("the storage says {length:?} bytes, expected {}", file.size));
+        }
+        Ok(())
+    }
+
+    const CONTENT: &[u8] = b"0123456789";
+
+    fn sample() -> ModelFile {
+        let sha256 = hex(&Sha256::digest(CONTENT)).leak();
+        ModelFile { name: "sample.bin", size: CONTENT.len() as u64, sha256 }
+    }
+
+    /// Serves one canned answer per connection and hands back the requests it got.
+    fn server(answers: Vec<Vec<u8>>, hold_open: Duration) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sample.bin", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                    request.push(byte[0]);
+                }
+                requests.push(String::from_utf8(request).unwrap().to_lowercase());
+                stream.write_all(&answer).unwrap();
+                std::thread::sleep(hold_open);
+            }
+            requests
+        });
+        (url, thread)
+    }
+
+    fn answer(status: &str, length: usize, body: &[u8]) -> Vec<u8> {
+        let mut answer =
+            format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
+                .into_bytes();
+        answer.extend_from_slice(body);
+        answer
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("dictum-model-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fetch(url: &str, dir: &TempDir, idle: Duration) -> Result<Vec<u8>> {
+        let target = dir.0.join("sample.bin");
+        download_file(&agent_with(idle), url, &target, &sample(), &AtomicBool::new(false), |_| {})?;
+        assert!(!dir.0.join("sample.bin.part").exists());
+        Ok(fs::read(&target)?)
+    }
+
+    #[test]
+    fn a_complete_partial_file_needs_no_request() {
+        let dir = TempDir::new("complete");
+        fs::write(dir.0.join("sample.bin.part"), CONTENT).unwrap();
+        // Nothing listens on port 9: a request would fail.
+        let got = fetch("http://127.0.0.1:9/sample.bin", &dir, Duration::from_secs(5)).unwrap();
+        assert_eq!(got, CONTENT);
+    }
+
+    #[test]
+    fn a_damaged_full_size_partial_file_starts_over() {
+        for damaged in [&b"012345678X"[..], b"0123456789 and more"] {
+            let dir = TempDir::new("damaged");
+            fs::write(dir.0.join("sample.bin.part"), damaged).unwrap();
+            let (url, server) = server(vec![answer("200 OK", 10, CONTENT)], Duration::ZERO);
+            assert_eq!(fetch(&url, &dir, Duration::from_secs(5)).unwrap(), CONTENT);
+            assert!(!server.join().unwrap()[0].contains("range:"), "from the beginning");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_download_resumes() {
+        let dir = TempDir::new("resume");
+        fs::write(dir.0.join("sample.bin.part"), &CONTENT[..4]).unwrap();
+        let (url, server) = server(vec![answer("206 Partial Content", 6, &CONTENT[4..])], Duration::ZERO);
+        assert_eq!(fetch(&url, &dir, Duration::from_secs(5)).unwrap(), CONTENT);
+        assert!(server.join().unwrap()[0].contains("range: bytes=4-"));
+    }
+
+    #[test]
+    fn a_stalled_download_fails_and_keeps_what_arrived() {
+        let dir = TempDir::new("stall");
+        // Four of ten bytes, then silence on an open connection.
+        let (url, server) = server(vec![answer("200 OK", 10, &CONTENT[..4])], Duration::from_millis(1500));
+        let started = std::time::Instant::now();
+        let error = fetch(&url, &dir, Duration::from_millis(300)).unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(1400), "gave up before the server did: {error:#}");
+        assert!(format!("{error:#}").contains("timeout"), "{error:#}");
+        assert_eq!(fs::read(dir.0.join("sample.bin.part")).unwrap(), &CONTENT[..4], "resumable");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_slow_download_that_keeps_going_is_not_cut_off() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sample.bin", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            stream.write_all(&answer("200 OK", 10, b"")).unwrap();
+            for byte in CONTENT {
+                std::thread::sleep(Duration::from_millis(100));
+                stream.write_all(&[*byte]).unwrap();
+            }
+        });
+        // A second in all, more than the idle limit, but never silent that long.
+        let dir = TempDir::new("slow");
+        assert_eq!(fetch(&url, &dir, Duration::from_millis(500)).unwrap(), CONTENT);
+        server.join().unwrap();
     }
 }
