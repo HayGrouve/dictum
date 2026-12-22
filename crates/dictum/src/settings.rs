@@ -299,12 +299,16 @@ impl Form {
         let mut lines =
             controls_help(hotkey, polish, &self.original.hands_free_key, &self.original.cancel_key);
         // A hotkey that works badly (one from an older version, say) is no reason for a message at
-        // every start; this is where to say it.
+        // every start; this is where to say it. Keys it takes away are in the lines about those.
         let mut config = self.original.clone();
         (config.hotkey, config.polish.hotkey) = (hotkey.into(), polish.unwrap_or_default().into());
-        for problem in config.bindings().1.into_iter().filter(|p| p.works) {
-            let line = if problem.setting == KeySetting::PolishHotkey { 1 } else { 0 };
-            lines[line] = problem.message;
+        let (bindings, problems) = config.bindings();
+        for problem in problems.into_iter().filter(|p| p.works) {
+            match problem.setting {
+                KeySetting::PolishHotkey => lines[1] = problem.message,
+                _ if bindings.hotkey.goes_off_while_typing() => lines[0] = problem.message,
+                _ => {}
+            }
         }
         Some(lines)
     }
@@ -429,7 +433,12 @@ pub fn controls_help(
     cancel_key: &str,
 ) -> [String; CONTROLS_LINES] {
     let key = |spec: &str| hotkey::parse_key(spec).map_or_else(|_| spec.to_string(), hotkey::key_name);
+    let held = |spec: &str| {
+        Hotkey::parse(hotkey).is_ok_and(|h| hotkey::parse_key(spec).is_ok_and(|key| h.contains(key)))
+    };
+    let (no_hands_free, no_cancel) = (held(hands_free_key), held(cancel_key));
     let hotkey = hotkey_label(hotkey);
+    let (hands_free, cancel) = (key(hands_free_key), key(cancel_key));
     [
         format!("Hold {hotkey} and speak; release to insert the text."),
         match polish {
@@ -441,11 +450,22 @@ pub fn controls_help(
                 "Pick a hotkey under “Polished prompts” to also dictate prompts Claude cleans up.".to_string()
             }
         },
-        format!(
-            "While holding, tap {} to keep recording hands-free; press the hotkey again to finish.",
-            key(hands_free_key)
-        ),
-        format!("Press {} while recording, or until the text is in, to discard it.", key(cancel_key)),
+        if no_hands_free {
+            format!("Hands-free isn't available with {hotkey}, because {hands_free} is part of it.")
+        } else if no_cancel {
+            format!(
+                "While holding, tap {hands_free} to go hands-free; pressing the hotkey again discards it."
+            )
+        } else {
+            format!(
+                "While holding, tap {hands_free} to keep recording hands-free; press the hotkey again to finish."
+            )
+        },
+        if no_cancel {
+            format!("Press {cancel} after releasing the hotkey, until the text is in, to discard it.")
+        } else {
+            format!("Press {cancel} while recording, or until the text is in, to discard it.")
+        },
     ]
 }
 
@@ -671,11 +691,27 @@ mod tests {
     #[test]
     fn the_controls_say_what_is_wrong_with_a_hotkey_that_works_badly() {
         let form = old("ctrl+shift+space", "right_ctrl+space");
-        let [hold, polish, ..] = form.controls("Ctrl+Shift+Space", "Right Ctrl+Space").unwrap();
-        assert_eq!(hold, "Ctrl+Shift+Space works badly as the hotkey: Space also switches to hands-free.");
+        let [hold, polish, hands_free, cancel] =
+            form.controls("Ctrl+Shift+Space", "Right Ctrl+Space").unwrap();
+        assert!(hold.starts_with("Hold Ctrl+Shift+Space"));
         assert!(polish.starts_with("Right Ctrl+Space works badly for polished prompts"), "{polish}");
-        let [hold, polish, ..] = form.controls("F13", POLISH_OFF).unwrap();
+        assert_eq!(
+            hands_free,
+            "Hands-free isn't available with Ctrl+Shift+Space, because Space is part of it."
+        );
+        assert!(cancel.starts_with("Press Esc while recording"));
+
+        let [_, _, hands_free, cancel] = form.controls("Ctrl+Esc", POLISH_OFF).unwrap();
+        assert!(hands_free.contains("pressing the hotkey again discards it"), "{hands_free}");
+        assert!(cancel.starts_with("Press Esc after releasing the hotkey"), "{cancel}");
+        // Typing, and Space is part of it as well.
+        let [hold, _, hands_free, _] = form.controls("Shift+Space", POLISH_OFF).unwrap();
+        assert!(hold.contains("works badly as the hotkey: it goes off while you type"), "{hold}");
+        assert!(hands_free.starts_with("Hands-free isn't available"), "{hands_free}");
+
+        let [hold, polish, hands_free, _] = form.controls("F13", POLISH_OFF).unwrap();
         assert!(hold.starts_with("Hold F13") && polish.contains("Pick a hotkey"));
+        assert!(hands_free.contains("tap Space"));
     }
 
     #[test]

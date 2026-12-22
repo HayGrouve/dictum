@@ -183,18 +183,32 @@ impl Hotkey {
         if let Some(refusal) = self.never_fires(os) {
             return Some(refusal);
         }
-        let shortcut = self.combo.iter().any(|m| m.is_modifier() && !m.is_shift());
-        if !shortcut && self.combo.iter().filter_map(|m| m.exact()).any(Key::types) {
+        if self.goes_off_while_typing() {
             let reason = "it goes off while you type; add Ctrl or Alt, or use a key that types nothing";
             return Some(Refusal { reason: reason.into(), fires: true });
         }
-        for (key, does) in [(hands_free, "switches to hands-free"), (cancel, "cancels")] {
+        // Pressed while the hotkey is held, a key of the hotkey itself does nothing more.
+        for (key, lost) in
+            [(hands_free, "hands-free isn't available"), (cancel, "it can't be cancelled while you hold it")]
+        {
             if self.contains(key) {
-                let reason = format!("{} also {does}", key_name(key));
+                let reason = format!("{lost}, because {} is part of it", key_name(key));
                 return Some(Refusal { reason, fires: true });
             }
         }
         None
+    }
+
+    pub fn goes_off_while_typing(&self) -> bool {
+        let shortcut = self.combo.iter().any(|m| m.is_modifier() && !m.is_shift());
+        !shortcut && self.combo.iter().filter_map(|m| m.exact()).any(Key::types)
+    }
+
+    /// Whether `longer` has all keys of this hotkey, so that this one goes off on the way to it.
+    pub fn is_part_of(&self, longer: &Hotkey) -> bool {
+        let has =
+            |m: &KeyMatch| longer.combo.iter().any(|l| l == m || l.exact().is_some_and(|k| m.matches(k)));
+        self.combo.iter().all(has)
     }
 
     /// Like [`Self::refusal`], for the hotkey that copies the last dictation. That one is pressed
@@ -711,12 +725,51 @@ mod tests {
             ("space", "while you type"),
             ("enter", "while you type"),
             ("a+b", "while you type"),
-            ("ctrl+shift+space", "hands-free"),
-            ("ctrl+escape", "cancels"),
+            ("ctrl+shift+space", "hands-free isn't available, because Space is part of it"),
+            ("ctrl+escape", "can't be cancelled while you hold it, because Esc is part of it"),
         ] {
             let refusal = refusal(spec, Os::Windows).unwrap_or_else(|| panic!("{spec} accepted"));
             assert!(refusal.fires && refusal.reason.contains(why), "{spec}: {refusal:?}");
         }
+    }
+
+    /// What the reasons of [`Hotkey::refusal`] and the settings window say about such hotkeys.
+    #[test]
+    fn a_hotkey_with_the_hands_free_or_cancel_key_does_what_we_say() {
+        let mut h = Harness::new("ctrl+shift+space");
+        h.down(Key::LCtrl);
+        h.down(Key::LShift);
+        assert_eq!(h.act(Key::Space, true), Some(Action::Start(Style::Plain)));
+        h.wait(1000);
+        assert_eq!(h.act(Key::Space, true), None, "auto-repeat");
+        assert_eq!(h.act(Key::Space, false), Some(Action::Stop), "no hands-free");
+
+        // The cancel key: not while holding; hands-free, pressing the hotkey again discards.
+        let mut h = Harness::new("ctrl+escape");
+        h.down(Key::LCtrl);
+        assert_eq!(h.act(Key::Escape, true), Some(Action::Start(Style::Plain)));
+        h.wait(1000);
+        assert_eq!(h.act(Key::Space, true), Some(Action::LockHandsFree));
+        h.up(Key::Space);
+        h.up(Key::Escape);
+        h.up(Key::LCtrl);
+        h.down(Key::LCtrl);
+        assert_eq!(h.act(Key::Escape, true), Some(Action::Cancel));
+
+        // A longer hotkey with the key in it: the shorter one goes off first.
+        let mut h = Harness::new("ctrl+alt");
+        h.m = Machine::new(Hotkey::parse("ctrl+alt").unwrap(), Key::Space, Key::Escape)
+            .with_polish(Some(Hotkey::parse("ctrl+alt+space").unwrap()));
+        h.down(Key::LCtrl);
+        assert_eq!(h.act(Key::LAlt, true), Some(Action::Start(Style::Plain)));
+        assert_eq!(h.act(Key::Space, true), Some(Action::LockHandsFree));
+    }
+
+    #[test]
+    fn hotkeys_within_hotkeys() {
+        let part = |a: &str, b: &str| Hotkey::parse(a).unwrap().is_part_of(&Hotkey::parse(b).unwrap());
+        assert!(part("ctrl+alt", "ctrl+alt+space") && part("ctrl", "right_ctrl+space"));
+        assert!(!part("ctrl+win", "ctrl+alt+space") && !part("right_ctrl", "ctrl+space"));
     }
 
     #[test]

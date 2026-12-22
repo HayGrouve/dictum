@@ -204,6 +204,14 @@ pub struct KeyProblem {
     pub works: bool,
 }
 
+impl KeyProblem {
+    /// For the tray's tooltip, which has little room: without the reason.
+    pub fn short(&self) -> String {
+        let what = self.message.split_once(": ").map_or(self.message.as_str(), |(what, _)| what);
+        format!("{}. {}", what.trim_end_matches('.'), self.meanwhile)
+    }
+}
+
 impl fmt::Display for KeyProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.message, self.meanwhile)
@@ -281,7 +289,17 @@ impl Config {
                     None
                 }
                 Ok(polish) => Some(polish),
-                Err((Some(polish), reason)) => {
+                Err((Some(polish), mut reason)) => {
+                    // Then the plain one goes off on the way to this one.
+                    if hotkey.is_part_of(&polish) {
+                        for (key, does) in [(hands_free, "makes it hands-free"), (cancel, "cancels it")] {
+                            if polish.contains(key) {
+                                let key = hotkey::key_name(key);
+                                reason = format!("{hotkey} starts a plain dictation, and {key} then {does}");
+                                break;
+                            }
+                        }
+                    }
                     add(
                         KeySetting::PolishHotkey,
                         format!("{polish} works badly for polished prompts: {reason}."),
@@ -779,9 +797,17 @@ mod tests {
             assert_eq!(
                 messages,
                 [
-                    "Ctrl+Shift+Space works badly as the hotkey: Space also switches to hands-free.",
-                    "Ctrl+F9+Space works badly for polished prompts: Space also switches to hands-free.",
+                    "Ctrl+Shift+Space works badly as the hotkey: hands-free isn't available, because \
+                     Space is part of it.",
+                    "Ctrl+F9+Space works badly for polished prompts: hands-free isn't available, because \
+                     Space is part of it.",
                 ]
+            );
+            let (_, problems) = on(os, "hotkey = \"ctrl+f9\"\n[polish]\nhotkey = \"ctrl+f9+space\"\n");
+            assert_eq!(
+                problems[0].message,
+                "Ctrl+F9+Space works badly for polished prompts: Ctrl+F9 starts a plain dictation, and \
+                 Space then makes it hands-free."
             );
         }
     }
