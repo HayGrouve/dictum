@@ -13,6 +13,7 @@ mod flight;
 mod hotkey;
 mod icons;
 mod indicator;
+mod mic;
 mod notice;
 mod pipeline;
 mod polish;
