@@ -208,9 +208,10 @@ fn unpack(zip: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
             continue;
         }
         // Release zips are flat; Windows tools may still write backslashes.
-        let name = entry.name().rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+        let path = entry.name()?.into_owned();
+        let name = path.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
         if name.is_empty() || name.starts_with('.') {
-            bail!("unexpected file {:?} in the update", entry.name());
+            bail!("unexpected file {path:?} in the update");
         }
         let mut data = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut data)?;
@@ -301,12 +302,12 @@ fn unpack_bundle(zip: &[u8]) -> Result<Vec<BundleFile>> {
         if entry.is_dir() {
             continue;
         }
-        let path =
-            entry.enclosed_name().with_context(|| format!("unsafe path {:?} in the update", entry.name()))?;
+        let name = entry.name()?.into_owned();
+        let path = entry.enclosed_name().with_context(|| format!("unsafe path {name:?} in the update"))?;
         let Ok(inner) = path.strip_prefix(BUNDLE) else {
-            bail!("unexpected file {:?} in the update", entry.name());
+            bail!("unexpected file {name:?} in the update");
         };
-        ensure!(!entry.is_symlink(), "unexpected link {:?} in the update", entry.name());
+        ensure!(!entry.is_symlink(), "unexpected link {name:?} in the update");
         let mode = entry.unix_mode().unwrap_or(0o644) & 0o777;
         let mut data = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut data)?;

@@ -20,7 +20,7 @@ toml = "1"
 toml_edit = "0.25"
 # TLS features come from dictum-engine, whose agent this crate reuses.
 ureq = { version = "3", default-features = false }
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal = "0.18"
@@ -120,7 +120,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 
 [dev-dependencies]
 hound = "3.5"
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 embed-resource = "3"
