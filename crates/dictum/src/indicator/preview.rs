@@ -67,7 +67,16 @@ fn messages() -> Vec<(&'static str, Tone, String)> {
         notice("ready", notice::ready("Ctrl+Win")),
         notice(
             "model-failed",
-            notice::model_failed("could not download the speech model. Trying again in 15 s"),
+            notice::model_failed(
+                "could not download the speech model: no connection to huggingface.co; check your \
+                 internet connection. Trying again in 15 s",
+            ),
+        ),
+        notice(
+            "model-failed-disk",
+            notice::model_failed(
+                "could not download the speech model: the disk is full. Trying again in 60 s",
+            ),
         ),
         notice("no-microphone", notice::no_microphone("no microphone found")),
         ("silent", Tone::Problem, notice::silent("Microphone (Blue Yeti)")),
@@ -81,8 +90,8 @@ fn messages() -> Vec<(&'static str, Tone, String)> {
         notice(
             "settings",
             notice::settings(
-                "Ctrl+Shift+Space can't be the hotkey: Space is the key that keeps recording hands-free \
-                 while you hold the hotkey. Pick another one in Settings.",
+                "Fn can't be the hotkey: the keyboard handles Fn itself, so Windows never sees it. \
+                 Using Ctrl+Win instead.",
             ),
         ),
         (

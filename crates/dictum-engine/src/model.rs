@@ -1,12 +1,13 @@
 //! Model manifest and a resumable, checksum-verified downloader.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 // Not covered by ureq's semver promises; Cargo.lock pins the version we build with.
 use ureq::unversioned::resolver::DefaultResolver;
@@ -102,7 +103,9 @@ impl ModelSpec {
         cancel: &AtomicBool,
         mut progress: impl FnMut(u64, u64),
     ) -> Result<()> {
-        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+        fs::create_dir_all(dir)
+            .map_err(disk)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
         let agent = agent();
         let total = self.total_size();
         let mut done = 0;
@@ -122,6 +125,71 @@ impl ModelSpec {
     }
 }
 
+/// What kept a download from finishing, in words for the user. It is part of the error
+/// (`error.downcast_ref::<DownloadProblem>()`); the rest of the chain has the details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadProblem {
+    /// The server wasn't found or didn't answer.
+    Unreachable,
+    /// The connection broke off or stalled; what arrived is kept.
+    Interrupted,
+    /// The server answered with this HTTP status.
+    Server(u16),
+    /// Any other trouble with the connection, such as its encryption.
+    Connection,
+    DiskFull,
+    /// The files can't be written, or read back.
+    Disk,
+    /// All of it arrived, but it isn't what it should be.
+    Damaged,
+}
+
+impl fmt::Display for DownloadProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unreachable => "no connection to huggingface.co; check your internet connection",
+            Self::Interrupted => "the connection broke off; the download will continue where it stopped",
+            Self::Server(status) => return write!(f, "huggingface.co answered with an error ({status})"),
+            Self::Connection => "no secure connection to huggingface.co",
+            Self::DiskFull => "the disk is full",
+            Self::Disk => "its folder can't be written to",
+            Self::Damaged => "the downloaded file was damaged, so it has to start over",
+        })
+    }
+}
+
+impl DownloadProblem {
+    fn of_request(error: &ureq::Error) -> Self {
+        use io::ErrorKind::*;
+        match error {
+            ureq::Error::StatusCode(status) => Self::Server(*status),
+            ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => Self::Unreachable,
+            ureq::Error::Timeout(_) => Self::Interrupted,
+            ureq::Error::Io(e) => match e.kind() {
+                ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof => Self::Interrupted,
+                InvalidData | InvalidInput => Self::Connection,
+                // Also what the system says when it can't look up the name.
+                _ => Self::Unreachable,
+            },
+            _ => Self::Connection,
+        }
+    }
+
+    fn of_disk(error: &io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::DiskFull,
+            _ => Self::Disk,
+        }
+    }
+}
+
+fn disk(error: io::Error) -> anyhow::Error {
+    let problem = DownloadProblem::of_disk(&error);
+    anyhow::Error::new(error).context(problem)
+}
+
 fn download_file(
     agent: &ureq::Agent,
     url: &str,
@@ -134,7 +202,7 @@ fn download_file(
     let mut hasher = Sha256::new();
     let mut have = 0u64;
     if let Ok(mut existing) = File::open(&part) {
-        have = io::copy(&mut existing, &mut HashWriter(&mut hasher))?;
+        have = io::copy(&mut existing, &mut HashWriter(&mut hasher)).map_err(disk)?;
     }
     if have >= file.size {
         // Everything is there already (the last run ended before the file was moved into place):
@@ -144,7 +212,9 @@ fn download_file(
             return move_into_place(&part, target);
         }
         log::warn!("the partial download of {} is damaged; starting it over", file.name);
-        fs::remove_file(&part).with_context(|| format!("failed to remove {}", part.display()))?;
+        fs::remove_file(&part)
+            .map_err(disk)
+            .with_context(|| format!("failed to remove {}", part.display()))?;
         have = 0;
         hasher = Sha256::new();
     }
@@ -153,7 +223,10 @@ fn download_file(
     if have > 0 {
         request = request.header("Range", format!("bytes={have}-"));
     }
-    let mut response = request.call()?;
+    let mut response = request.call().map_err(|e| {
+        let problem = DownloadProblem::of_request(&e);
+        anyhow::Error::new(e).context(problem)
+    })?;
     let resumed = response.status() == 206;
     if !resumed && have > 0 {
         // Server ignored the range request: start over.
@@ -166,6 +239,7 @@ fn download_file(
         .append(resumed)
         .truncate(!resumed)
         .open(&part)
+        .map_err(disk)
         .with_context(|| format!("failed to open {}", part.display()))?;
 
     let mut reader = response.body_mut().as_reader();
@@ -175,32 +249,33 @@ fn download_file(
         if cancel.load(Ordering::Relaxed) {
             bail!("download cancelled");
         }
-        let n = reader.read(&mut buf)?;
+        let n = reader.read(&mut buf).context(DownloadProblem::Interrupted)?;
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n])?;
+        out.write_all(&buf[..n]).map_err(disk)?;
         hasher.update(&buf[..n]);
         have += n as u64;
         progress(have);
     }
-    out.sync_all()?;
+    out.sync_all().map_err(disk)?;
     drop(out);
 
     let digest = hex(&hasher.finalize());
     if have != file.size || digest != file.sha256 {
         let _ = fs::remove_file(&part);
-        bail!(
+        let error = anyhow!(
             "verification failed (got {have} bytes, sha256 {digest}; expected {} bytes, sha256 {})",
             file.size,
             file.sha256
         );
+        return Err(error.context(DownloadProblem::Damaged));
     }
     move_into_place(&part, target)
 }
 
 fn move_into_place(part: &Path, target: &Path) -> Result<()> {
-    fs::rename(part, target).with_context(|| format!("failed to move {}", part.display()))
+    fs::rename(part, target).map_err(disk).with_context(|| format!("failed to move {}", part.display()))
 }
 
 /// Fetches a small resource (at most `limit` bytes) over HTTPS with the OS certificate store.
@@ -497,8 +572,47 @@ mod tests {
         let error = fetch(&url, &dir, Duration::from_millis(300)).unwrap_err();
         assert!(started.elapsed() < Duration::from_millis(1400), "gave up before the server did: {error:#}");
         assert!(format!("{error:#}").contains("timeout"), "{error:#}");
+        assert_eq!(error.downcast_ref(), Some(&DownloadProblem::Interrupted));
         assert_eq!(fs::read(dir.0.join("sample.bin.part")).unwrap(), &CONTENT[..4], "resumable");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn errors_say_what_went_wrong() {
+        let dir = TempDir::new("problems");
+        let problem = |url: &str, dir: &TempDir| {
+            let error = fetch(url, dir, Duration::from_secs(5)).context("on top").unwrap_err();
+            *error.downcast_ref::<DownloadProblem>().unwrap_or_else(|| panic!("{error:#}"))
+        };
+        for (status, expected) in [
+            ("503 Service Unavailable", DownloadProblem::Server(503)),
+            ("404 Not Found", DownloadProblem::Server(404)),
+        ] {
+            let (url, server) = server(vec![answer(status, 0, b"")], Duration::ZERO);
+            assert_eq!(problem(&url, &dir), expected);
+            server.join().unwrap();
+        }
+        let (url, server_thread) = server(vec![answer("200 OK", 10, b"9876543210")], Duration::ZERO);
+        assert_eq!(problem(&url, &dir), DownloadProblem::Damaged);
+        server_thread.join().unwrap();
+        // The server hangs up halfway.
+        let (url, server_thread) = server(vec![answer("200 OK", 10, &CONTENT[..4])], Duration::ZERO);
+        assert_eq!(problem(&url, &dir), DownloadProblem::Interrupted);
+        server_thread.join().unwrap();
+        assert_eq!(fs::read(dir.0.join("sample.bin.part")).unwrap(), &CONTENT[..4], "resumable");
+
+        // Nobody listens there any more, or there is no such host.
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert_eq!(problem(&format!("http://{gone}/sample.bin"), &dir), DownloadProblem::Unreachable);
+        assert_eq!(DownloadProblem::of_request(&ureq::Error::HostNotFound), DownloadProblem::Unreachable);
+
+        // The folder is gone.
+        let (url, server_thread) = server(vec![answer("200 OK", 10, CONTENT)], Duration::ZERO);
+        fs::remove_dir_all(&dir.0).unwrap();
+        assert_eq!(problem(&url, &dir), DownloadProblem::Disk);
+        server_thread.join().unwrap();
+        let full = disk(io::Error::from(io::ErrorKind::StorageFull));
+        assert_eq!(full.downcast_ref(), Some(&DownloadProblem::DiskFull));
     }
 
     #[test]

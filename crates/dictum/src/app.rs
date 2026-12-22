@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, select};
+use dictum_engine::model::DownloadProblem;
 use dictum_engine::{Parakeet, Vad};
 
 use crate::activity::{self, Activity, Loading, Problem};
@@ -91,7 +92,10 @@ pub fn run() -> Result<()> {
     let (bindings, key_problems) = config.bindings();
     for problem in &key_problems {
         log::warn!("{problem}");
-        settings_errors.push(problem.to_string());
+        // One that works, if badly, is only worth a line in the log and in the settings window.
+        if !problem.works {
+            settings_errors.push(problem.to_string());
+        }
     }
     log::info!(
         "hotkey: {} (hands-free: {:?}, cancel: {:?})",
@@ -160,7 +164,10 @@ pub fn run() -> Result<()> {
                     Ok(engine) => break engine,
                     Err(e) => {
                         log::error!("{e:#}; retrying in {}s", delay.as_secs());
-                        board.update(|s| s.loading_failed(&e.to_string(), delay));
+                        // For a failed download, also why; the log has all of it.
+                        let why = e.downcast_ref::<DownloadProblem>();
+                        let error = why.map_or_else(|| e.to_string(), |why| format!("{e}: {why}"));
+                        board.update(|s| s.loading_failed(&error, delay));
                         std::thread::sleep(delay);
                         delay = (delay * 2).min(Duration::from_secs(300));
                     }
@@ -403,7 +410,7 @@ fn load_engine(config: &Config, models_dir: &std::path::Path, board: &Board) -> 
     }
     board.update(|s| s.loading(Loading::Model));
     let started = Instant::now();
-    let engine = Parakeet::load(&dir, &config.engine_options())?;
+    let engine = Parakeet::load(&dir, &config.engine_options()).context("could not load the speech model")?;
     log::info!("speech model ready in {:.2?}", started.elapsed());
     Ok(engine)
 }
@@ -487,7 +494,7 @@ impl Controller {
             }
             if !self.dictation.is_recording() {
                 if recovered.elapsed() >= RECOVER_EVERY {
-                    if self.mic.recover() {
+                    if self.mic.recover(Instant::now()) {
                         self.board.update(|s| s.resolved(Problem::Microphone));
                     }
                     recovered = Instant::now();
