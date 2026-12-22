@@ -121,6 +121,17 @@ impl KeyMatch {
         }
     }
 
+    /// The keys it stands for.
+    fn keys(self) -> Vec<Key> {
+        match self {
+            KeyMatch::Ctrl => vec![Key::LCtrl, Key::RCtrl],
+            KeyMatch::Shift => vec![Key::LShift, Key::RShift],
+            KeyMatch::Alt => vec![Key::LAlt, Key::RAlt],
+            KeyMatch::Meta => vec![Key::LMeta, Key::RMeta],
+            KeyMatch::Exact(key) => vec![key],
+        }
+    }
+
     fn exact(self) -> Option<Key> {
         match self {
             KeyMatch::Exact(key) => Some(key),
@@ -138,10 +149,20 @@ impl KeyMatch {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Hotkey {
     pub combo: Vec<KeyMatch>,
 }
+
+/// The order doesn't matter: `win+ctrl` is `ctrl+win`.
+impl PartialEq for Hotkey {
+    fn eq(&self, other: &Self) -> bool {
+        // No key is in a combo twice.
+        self.combo.len() == other.combo.len() && self.combo.iter().all(|m| other.combo.contains(m))
+    }
+}
+
+impl Eq for Hotkey {}
 
 impl Hotkey {
     /// Parses specs like `ctrl+win`, `right_ctrl`, `ctrl+alt+d`, `f13`, `fn`.
@@ -202,6 +223,20 @@ impl Hotkey {
     pub fn goes_off_while_typing(&self) -> bool {
         let shortcut = self.combo.iter().any(|m| m.is_modifier() && !m.is_shift());
         !shortcut && self.combo.iter().filter_map(|m| m.exact()).any(Key::types)
+    }
+
+    /// Whether the same key presses can mean both: `ctrl` and `right_ctrl`, say.
+    pub fn overlaps(&self, other: &Hotkey) -> bool {
+        let theirs = other.ways();
+        self.ways().iter().any(|way| theirs.contains(way))
+    }
+
+    /// Every set of keys to press it with: left or right Ctrl, and so on.
+    fn ways(&self) -> Vec<HashSet<Key>> {
+        self.combo.iter().fold(vec![HashSet::new()], |ways, m| {
+            let with = |way: &HashSet<Key>, key| way.iter().copied().chain([key]).collect();
+            ways.iter().flat_map(|way| m.keys().into_iter().map(move |key| with(way, key))).collect()
+        })
     }
 
     /// Whether `longer` has all keys of this hotkey, so that this one goes off on the way to it.
@@ -455,17 +490,12 @@ impl Machine {
         &self.hotkeys[self.active].1
     }
 
-    /// The hotkey that is held with nothing else, if `key` is part of it. When both are, the
-    /// longer one wins (it contains the other).
+    /// The hotkey that is held with nothing else, if `key` is part of it. If that could be both,
+    /// it is the plain one: what was said must not go to the LLM by mistake.
     fn started_by(&self, key: Key) -> Option<usize> {
-        self.hotkeys
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, h))| {
-                h.contains(key) && h.satisfied_by(&self.down) && self.down.iter().all(|&k| h.contains(k))
-            })
-            .max_by_key(|(_, (_, h))| h.combo.len())
-            .map(|(i, _)| i)
+        self.hotkeys.iter().position(|(_, h)| {
+            h.contains(key) && h.satisfied_by(&self.down) && self.down.iter().all(|&k| h.contains(k))
+        })
     }
 
     /// Drops keys the platform reports as no longer held (missed key-up events, e.g. after the
@@ -536,6 +566,12 @@ impl Machine {
                 }
             }
             State::Holding { since } => {
+                // The plain hotkey completed after all (`right_ctrl` polishes, and Win makes it
+                // `ctrl+win`): however late, and whatever else the key does, it is a plain one.
+                if self.active != 0 && self.started_by(key) == Some(0) {
+                    self.active = 0;
+                    return self.act(Action::Start(self.hotkeys[0].0), false);
+                }
                 if self.current().contains(key) {
                     return Outcome::default();
                 }
@@ -763,6 +799,58 @@ mod tests {
         h.down(Key::LCtrl);
         assert_eq!(h.act(Key::LAlt, true), Some(Action::Start(Style::Plain)));
         assert_eq!(h.act(Key::Space, true), Some(Action::LockHandsFree));
+    }
+
+    #[test]
+    fn what_could_be_the_plain_hotkey_is_never_polished() {
+        let machine = |plain: &str, polish: &str| {
+            let mut h = Harness::new(plain);
+            h.m = Machine::new(Hotkey::parse(plain).unwrap(), Key::Space, Key::Escape)
+                .with_polish(Some(Hotkey::parse(polish).unwrap()));
+            h
+        };
+        // The same keys can be both.
+        for (plain, polish) in [("ctrl", "right_ctrl"), ("right_ctrl", "ctrl")] {
+            let mut h = machine(plain, polish);
+            assert_eq!(h.act(Key::RCtrl, true), Some(Action::Start(Style::Plain)), "{plain}, {polish}");
+        }
+        // The polish hotkey on the way to the plain one, quickly or slowly, even if the last key
+        // is the hands-free key.
+        for (plain, polish, first, last) in [
+            ("ctrl+win", "right_ctrl", vec![Key::RCtrl], Key::LMeta),
+            ("ctrl+alt", "right_alt", vec![Key::RAlt], Key::LCtrl),
+            ("ctrl+alt+space", "ctrl+alt", vec![Key::LCtrl, Key::LAlt], Key::Space),
+        ] {
+            for wait in [50, 2000] {
+                let mut h = machine(plain, polish);
+                let started = first.iter().filter_map(|&key| h.act(key, true)).last();
+                assert_eq!(started, Some(Action::Start(Style::Polish)));
+                h.wait(wait);
+                assert_eq!(h.act(last, true), Some(Action::Start(Style::Plain)), "{plain} after {wait} ms");
+                h.wait(1000);
+                assert_eq!(h.act(last, false), Some(Action::Stop));
+            }
+        }
+    }
+
+    #[test]
+    fn hotkeys_are_compared_by_their_keys() {
+        let parse = |spec: &str| Hotkey::parse(spec).unwrap();
+        assert_eq!(parse("win+ctrl"), parse("ctrl+win"));
+        assert_ne!(parse("ctrl"), parse("right_ctrl"));
+        assert_ne!(parse("ctrl+win"), parse("ctrl+win+shift"));
+        for (a, b, same) in [
+            ("ctrl+win", "win+ctrl", true),
+            ("ctrl", "right_ctrl", true),
+            ("win+right_ctrl", "ctrl+left_win", true),
+            ("right_ctrl+alt", "ctrl+left_alt", true),
+            ("left_ctrl", "right_ctrl", false),
+            ("ctrl+win", "right_ctrl", false),
+            ("fn", "fn+shift", false),
+        ] {
+            assert_eq!(parse(a).overlaps(&parse(b)), same, "{a}, {b}");
+            assert_eq!(parse(b).overlaps(&parse(a)), same, "{b}, {a}");
+        }
     }
 
     #[test]

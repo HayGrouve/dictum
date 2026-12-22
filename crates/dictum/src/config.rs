@@ -207,8 +207,12 @@ pub struct KeyProblem {
 impl KeyProblem {
     /// For the tray's tooltip, which has little room: without the reason.
     pub fn short(&self) -> String {
-        let what = self.message.split_once(": ").map_or(self.message.as_str(), |(what, _)| what);
-        format!("{}. {}", what.trim_end_matches('.'), self.meanwhile)
+        format!("{}. {}", self.what(), self.meanwhile)
+    }
+
+    /// Only what is wrong, without the reason or a full stop.
+    pub fn what(&self) -> &str {
+        self.message.split_once(": ").map_or(self.message.as_str(), |(what, _)| what).trim_end_matches('.')
     }
 }
 
@@ -283,8 +287,18 @@ impl Config {
         let polish = match self.polish.hotkey.trim() {
             "" => None,
             spec => match usable(spec, |h| h.refusal(os, hands_free, cancel)) {
-                Ok(polish) | Err((Some(polish), _)) if polish == hotkey => {
-                    let message = format!("{polish} is already the dictation hotkey.");
+                // Dictations meant to stay here must not go to the LLM, so the plain one wins.
+                Ok(polish) | Err((Some(polish), _))
+                    if polish.overlaps(&hotkey) || polish.is_part_of(&hotkey) =>
+                {
+                    let cant = format!("{polish} can't be the hotkey for polished prompts");
+                    let message = if polish == hotkey {
+                        format!("{polish} is already the dictation hotkey.")
+                    } else if polish.overlaps(&hotkey) {
+                        format!("{cant}: it can be the same keys as {hotkey}, the dictation hotkey.")
+                    } else {
+                        format!("{cant}: it is part of {hotkey}, the dictation hotkey.")
+                    };
                     add(KeySetting::PolishHotkey, message, "Polished prompts are off.".into(), false);
                     None
                 }
@@ -295,7 +309,7 @@ impl Config {
                         for (key, does) in [(hands_free, "makes it hands-free"), (cancel, "cancels it")] {
                             if polish.contains(key) {
                                 let key = hotkey::key_name(key);
-                                reason = format!("{hotkey} starts a plain dictation, and {key} then {does}");
+                                reason = format!("{hotkey} starts first, and {key} then {does}");
                                 break;
                             }
                         }
@@ -320,7 +334,7 @@ impl Config {
         let copy_last = match self.copy_last_hotkey.trim() {
             "" => None,
             spec => match usable(spec, |h| h.copy_refusal(os, hands_free, cancel)) {
-                Ok(copy) if copy == hotkey || Some(&copy) == polish.as_ref() => {
+                Ok(copy) if copy.overlaps(&hotkey) || polish.as_ref().is_some_and(|p| copy.overlaps(p)) => {
                     let message = format!("`copy_last_hotkey` is {copy}, which already dictates.");
                     add(KeySetting::CopyLastHotkey, message, "It is off.".into(), false);
                     None
@@ -360,7 +374,7 @@ impl Config {
     /// The settings in `text`. Whether the keys they name can be used is up to
     /// [`Self::bindings`].
     pub fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).map_err(|e: toml::de::Error| anyhow!(whats_wrong(text, e.span())))
+        toml::from_str(text).map_err(|e: toml::de::Error| anyhow!(Mistake::find(text, e.span())))
     }
 
     /// Loads the config, writing the commented default file if there is none.
@@ -404,26 +418,55 @@ fn usable(
     }
 }
 
-/// Says where a settings file is wrong without quoting it, or the parser's message, which does:
-/// the line could hold the API key, and this goes to the log and into dialogs. Only names of
-/// settings that exist are repeated.
-fn whats_wrong(text: &str, span: Option<Range<usize>>) -> String {
-    let syntax = text.parse::<DocumentMut>().is_err();
-    let problem = if syntax {
-        "can't be read (text needs quotes, and every setting goes on its own line: name = value)"
-    } else {
-        "has a value of the wrong kind or one Dictum doesn't know"
-    };
-    let Some(before) = span.and_then(|span| text.get(..span.start.min(text.len()))) else {
-        return format!("a setting {problem}");
-    };
-    let line = before.matches('\n').count();
-    let name = text.lines().nth(line).and_then(|l| l.split_once('=')).map(|(name, _)| name.trim());
-    match name.filter(|name| is_setting(name)) {
-        Some(name) => format!("line {} (`{name}`) {problem}", line + 1),
-        None => format!("line {} {problem}", line + 1),
+/// Where a settings file is wrong. Neither the file is quoted nor the parser's message, which
+/// does: the line could hold the API key, and this goes to the log and into dialogs. Only names
+/// of settings that exist are repeated.
+#[derive(Debug)]
+pub struct Mistake {
+    line: Option<usize>,
+    setting: Option<String>,
+    /// The file can't be read at all from there on; otherwise it is the value that is wrong.
+    syntax: bool,
+}
+
+impl Mistake {
+    fn find(text: &str, span: Option<Range<usize>>) -> Self {
+        let syntax = text.parse::<DocumentMut>().is_err();
+        let Some(before) = span.and_then(|span| text.get(..span.start.min(text.len()))) else {
+            return Self { line: None, setting: None, syntax };
+        };
+        let line = before.matches('\n').count();
+        let name = text.lines().nth(line).and_then(|l| l.split_once('=')).map(|(name, _)| name.trim());
+        let setting = name.filter(|name| is_setting(name)).map(String::from);
+        Self { line: Some(line + 1), setting, syntax }
+    }
+
+    /// For the tray's tooltip, which has little room.
+    pub fn short(&self) -> String {
+        format!("{} {}", self.place(), if self.syntax { "can't be read" } else { "has a wrong value" })
+    }
+
+    fn place(&self) -> String {
+        match (self.line, &self.setting) {
+            (Some(line), Some(name)) => format!("line {line} (`{name}`)"),
+            (Some(line), None) => format!("line {line}"),
+            (None, _) => "a setting".into(),
+        }
     }
 }
+
+impl fmt::Display for Mistake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = if self.syntax {
+            "can't be read (text needs quotes, and every setting goes on its own line: name = value)"
+        } else {
+            "has a value of the wrong kind or one Dictum doesn't know"
+        };
+        write!(f, "{} {what}", self.place())
+    }
+}
+
+impl std::error::Error for Mistake {}
 
 fn is_setting(name: &str) -> bool {
     let known = |table: &Table| table.contains_key(name);
@@ -515,7 +558,7 @@ pub fn save_changes(path: &Path, from: &Config, to: &Config) -> Result<bool> {
 /// The settings window's fields, written into `text` where they changed.
 fn edit(text: &str, from: &Config, to: &Config) -> Result<String> {
     let mut doc: DocumentMut =
-        text.parse().map_err(|e: toml_edit::TomlError| anyhow!(whats_wrong(text, e.span())))?;
+        text.parse().map_err(|e: toml_edit::TomlError| anyhow!(Mistake::find(text, e.span())))?;
     let root = doc.as_table_mut();
     let mut set = |key: &str, changed: bool, value: Value| {
         if changed {
@@ -806,9 +849,33 @@ mod tests {
             let (_, problems) = on(os, "hotkey = \"ctrl+f9\"\n[polish]\nhotkey = \"ctrl+f9+space\"\n");
             assert_eq!(
                 problems[0].message,
-                "Ctrl+F9+Space works badly for polished prompts: Ctrl+F9 starts a plain dictation, and \
-                 Space then makes it hands-free."
+                "Ctrl+F9+Space works badly for polished prompts: Ctrl+F9 starts first, and Space then \
+                 makes it hands-free."
             );
+        }
+    }
+
+    #[test]
+    fn a_polish_hotkey_that_could_be_the_dictation_hotkey_is_off() {
+        for os in BOTH {
+            for (hotkey, polish, why) in [
+                ("ctrl+win", "win+ctrl", "is already the dictation hotkey."),
+                ("right_ctrl", "ctrl", "it can be the same keys as"),
+                ("ctrl", "right_ctrl", "it can be the same keys as"),
+                ("ctrl+alt+space", "ctrl+alt", "it is part of"),
+                ("ctrl+alt+f9", "alt+ctrl", "it is part of"),
+            ] {
+                let (bindings, problems) =
+                    on(os, &format!("hotkey = \"{hotkey}\"\n[polish]\nhotkey = \"{polish}\"\n"));
+                assert_eq!(bindings.hotkey, key(hotkey));
+                assert!(bindings.polish.is_none(), "{hotkey}, {polish}");
+                let problem = problems.iter().find(|p| p.setting == KeySetting::PolishHotkey).unwrap();
+                assert!(!problem.works && problem.message.contains(why), "{problem}");
+            }
+            // The other way round is fine: more keys, pressed on purpose.
+            let (bindings, problems) =
+                on(os, "hotkey = \"ctrl+alt\"\n[polish]\nhotkey = \"ctrl+alt+shift\"\n");
+            assert!(bindings.polish.is_some() && problems.is_empty(), "{problems:?}");
         }
     }
 

@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::config::Mistake;
 use crate::hotkey::Style;
 use crate::indicator::Phase;
 use crate::notice::{self, Notice, Tone};
@@ -17,6 +18,22 @@ pub fn shown(style: Style, polishes: bool) -> Style {
         Style::Polish if polishes => Style::Polish,
         _ => Style::Plain,
     }
+}
+
+/// What the tray says when the settings file can't be used; the message on screen says more.
+pub fn settings_ignored(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<Mistake>() {
+        Some(mistake) => format!("settings ignored: {}", mistake.short()),
+        None => "settings ignored: the file can't be opened".into(),
+    }
+}
+
+pub fn polish_unavailable(error: &anyhow::Error) -> String {
+    format!("polish unavailable ({error})")
+}
+
+pub fn microphone_unavailable(error: &anyhow::Error) -> String {
+    format!("microphone unavailable ({error})")
 }
 
 /// What the speech model is still busy with.
@@ -444,8 +461,57 @@ mod tests {
                 whole(&activity);
             }
         }
-        // Whatever a driver says.
-        activity.fail(Problem::Microphone, "грешка 😀 ".repeat(40));
+        // Hotkeys that collide.
+        for (hotkey, polish) in
+            [("ctrl+shift+alt+f13", "ctrl+shift+alt"), ("ctrl+shift+f13", "right_ctrl+right_shift+f13")]
+        {
+            let text = format!(
+                "hotkey = \"{hotkey}\"\ncopy_last_hotkey = \"{hotkey}\"\nhands_free_key = \"escape\"\n\
+                 [polish]\nhotkey = \"{polish}\"\n"
+            );
+            let problems = Config::parse(&text).unwrap().bindings().1;
+            assert_eq!(problems.len(), 3, "{problems:?}");
+            for problem in problems {
+                activity.fail(Problem::Settings, problem.short());
+                whole(&activity);
+            }
+        }
+        // A mistake in the file, at any setting: a wrong value, or no value at all.
+        let file = crate::config::default_file();
+        let mut mistakes = 0;
+        for (i, line) in file.lines().enumerate().filter(|(_, l)| !l.starts_with('#') && l.contains('=')) {
+            let name = line.split_once('=').unwrap().0.trim();
+            for value in ["{ x = 1 }", "sk-ant-oops oops"] {
+                let mut lines: Vec<String> = vec!["# far down".into(); 1000];
+                lines.extend(file.lines().map(String::from));
+                lines[1000 + i] = format!("{name} = {value}");
+                let error = Config::parse(&lines.join("\n")).unwrap_err().context("error in a file");
+                activity.fail(Problem::Settings, settings_ignored(&error));
+                whole(&activity);
+                let tooltip = view(&activity).1;
+                assert!(tooltip.contains(&format!("line {} (`{name}`)", 1001 + i)), "{tooltip}");
+                mistakes += 1;
+            }
+        }
+        assert!(mistakes > 30, "{mistakes}");
+        activity.fail(Problem::Settings, settings_ignored(&anyhow::anyhow!("access denied")));
+        whole(&activity);
+        activity.resolved(Problem::Settings);
+        // Polishing that isn't set up.
+        let mut polish = Config::default().polish;
+        for api_key in ["", "apikey_01abc"] {
+            polish.api_key = api_key.into();
+            // Without a key in the file, one may still be in the environment.
+            if let Err(error) = crate::polish::Polisher::from_config(&polish, &[]) {
+                activity.fail(Problem::Polish, polish_unavailable(&error));
+                whole(&activity);
+            }
+        }
+        activity.fail(Problem::Microphone, microphone_unavailable(&anyhow::anyhow!("no microphone found")));
+        whole(&activity);
+        // Whatever a driver says is cut off, if need be.
+        let error = anyhow::anyhow!("грешка 😀 ".repeat(40));
+        activity.fail(Problem::Microphone, microphone_unavailable(&error));
         let tooltip = view(&activity).1;
         assert!(tooltip.encode_utf16().count() <= TOOLTIP_MAX && tooltip.ends_with('…'), "{tooltip}");
     }
