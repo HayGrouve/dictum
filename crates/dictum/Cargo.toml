@@ -10,7 +10,6 @@ license.workspace = true
 anyhow.workspace = true
 crossbeam-channel = "0.5"
 dictum-engine.workspace = true
-dirs = "6"
 fontdue = "0.9"
 log.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -24,6 +23,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 cpal = "0.18"
+dirs = "6"
 tray-icon = "0.26"
 
 [target.'cfg(windows)'.dependencies]

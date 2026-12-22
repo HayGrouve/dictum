@@ -88,7 +88,8 @@ not be inserted, with where to find it. They never take focus either. They also 
 first start or a lost text would look like Dictum doing nothing.
 
 If the microphone stops working while you speak, what you said until then is still inserted. With a
-chosen `microphone` unplugged, Dictum uses the system default and goes back once yours returns.
+chosen `microphone` that is unplugged or doesn't work, Dictum uses the system default, and goes back
+to yours later.
 
 An icon in the tray (Windows) or menu bar (macOS) shows the state (grey = ready, red =
 listening, violet with a white sparkle = listening for a polished prompt, amber = transcribing,
@@ -221,8 +222,8 @@ Dictum copies your clipboard into memory shortly after you start talking; that c
 the app or touches disk, and is dropped once the paste is done or the dictation is cancelled.
 
 The API key is stored as plain text in `config.toml`, in your own user folder. On macOS a new file
-is readable only by you, and saving keeps whatever permissions the file has. Error messages about the file name the
-line and the setting, never what is written there.
+is readable only by you, and saving keeps whatever permissions the file has. If the file has an
+error, the message gives the line and setting, never the contents.
 
 ## Updating
 

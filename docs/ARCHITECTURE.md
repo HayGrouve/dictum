@@ -85,8 +85,9 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   default-device changes; mono mixdown in the callback. Which device that is, `mic.rs` decides,
   apart from cpal so it is tested everywhere: between dictations `recover` reopens a microphone that
   failed, and returns to the preferred one when the default stands in for it. A stream that works is
-  only closed once its replacement is open; a preferred microphone that is listed but doesn't open
-  is tried again after 10 s, then ever more rarely.
+  only closed once its replacement is open; a device that is listed but doesn't open
+  is tried again after 10 s, one that opens but sends nothing after a minute (the default serves
+  meanwhile), then ever more rarely; pressing the hotkey tries whatever is left.
 - **`watch.rs`** — judges one recording's audio: no audio for 2 s (5 s before the first, for slow
   Bluetooth headsets; 300 ms after an error from the system, as not every error is fatal) means the
   device is gone, and nothing above -70 dBFS for the first 3 s that it is muted. Losing the device
