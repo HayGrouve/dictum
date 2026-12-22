@@ -287,17 +287,10 @@ impl Config {
         let polish = match self.polish.hotkey.trim() {
             "" => None,
             spec => match usable(spec, |h| h.refusal(os, hands_free, cancel)) {
-                // Dictations meant to stay here must not go to the LLM, so the plain one wins. (If
-                // one is only part of the other, the keys held tell which: `hotkey::Machine`.)
-                Ok(polish) | Err((Some(polish), _)) if polish.overlaps(&hotkey) => {
-                    let message = if polish == hotkey {
-                        format!("{polish} is already the dictation hotkey.")
-                    } else {
-                        format!(
-                            "{polish} can't be the hotkey for polished prompts: it can be the same keys as \
-                             {hotkey}, the dictation hotkey."
-                        )
-                    };
+                // Dictations meant to stay here must not go to the LLM, so the plain one wins. If
+                // any press tells them apart, `hotkey::Machine` does.
+                Ok(polish) | Err((Some(polish), _)) if polish.same_presses(&hotkey) => {
+                    let message = format!("{polish} is already the dictation hotkey.");
                     add(KeySetting::PolishHotkey, message, "Polished prompts are off.".into(), false);
                     None
                 }
@@ -857,28 +850,30 @@ mod tests {
     }
 
     #[test]
-    fn a_polish_hotkey_that_could_be_the_dictation_hotkey_is_off() {
+    fn a_polish_hotkey_that_is_the_dictation_hotkey_is_off() {
         for os in BOTH {
-            for (hotkey, polish, why) in [
-                ("ctrl+win", "win+ctrl", "is already the dictation hotkey."),
-                ("right_ctrl", "ctrl", "it can be the same keys as"),
-                ("ctrl", "right_ctrl", "it can be the same keys as"),
-                ("right_ctrl+win", "ctrl+left_win", "it can be the same keys as"),
-            ] {
+            for (hotkey, polish) in
+                [("ctrl+win", "win+ctrl"), ("right_ctrl", "right_ctrl"), ("ctrl+shift+f9", "f9+ctrl+shift")]
+            {
                 let (bindings, problems) =
                     on(os, &format!("hotkey = \"{hotkey}\"\n[polish]\nhotkey = \"{polish}\"\n"));
                 assert_eq!(bindings.hotkey, key(hotkey));
                 assert!(bindings.polish.is_none(), "{hotkey}, {polish}");
                 let problem = problems.iter().find(|p| p.setting == KeySetting::PolishHotkey).unwrap();
-                assert!(!problem.works && problem.message.contains(why), "{problem}");
+                assert!(
+                    !problem.works && problem.message.contains("is already the dictation hotkey."),
+                    "{problem}"
+                );
             }
-            // One within the other is fine, either way round.
+            // One within the other is fine, either way round, and so is a special case.
             for (hotkey, polish) in [
                 ("ctrl+shift+win", "ctrl+win"),
                 ("ctrl+alt+f9", "alt+ctrl"),
                 ("ctrl+win", "right_ctrl"),
                 ("ctrl+alt", "ctrl+alt+shift"),
                 ("ctrl+win", "ctrl+win+alt"),
+                ("ctrl", "right_ctrl"),
+                ("right_ctrl", "ctrl"),
             ] {
                 let (bindings, problems) =
                     on(os, &format!("hotkey = \"{hotkey}\"\n[polish]\nhotkey = \"{polish}\"\n"));

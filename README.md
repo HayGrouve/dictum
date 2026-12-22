@@ -142,8 +142,9 @@ One of the two hotkeys can contain the other:
   joins, it is a normal dictation, and what you say is not sent. If you add Shift only after you have
   spoken and paused, the text up to that pause may already have been sent; its rewrite is dropped.
 
-Two hotkeys that can be the very same keys (`ctrl` and `right_ctrl`) don't work together: polishing
-stays off, so that a normal dictation is never sent by mistake.
+With `ctrl` as the normal one and `right_ctrl` to polish, the right Ctrl polishes and the left one
+doesn't: a press means the more specific hotkey. Only the same hotkey twice (`ctrl+win` and
+`win+ctrl`) doesn't work: polishing stays off then.
 
 If polishing fails, the log (*Open log*) says why. Common causes: the key's ID (`apikey_…`)
 pasted instead of the key, a key that isn't scoped to a workspace (create it inside one), or no

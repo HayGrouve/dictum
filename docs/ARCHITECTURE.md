@@ -82,10 +82,12 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   that must never reach the API by mistake: completing the plain hotkey while the polish one's keys
   are held (`ctrl+win`, then Shift for `ctrl+shift+win`; `right_ctrl`, then Win for `ctrl+win`)
   makes it plain at any time. `set_style` tells the worker at once, past the jobs in its queue, and
-  drops a rewrite under way. `Config::bindings` turns polishing off only if both hotkeys can be the
-  very same keys. While the hotkey is held, nothing goes to the API for the first 350 ms
-  (`SETTLED`), as it may still become another one; then `Polisher::warm` opens the connection with a
-  free `GET /v1/models`, at most every 10 s, so the first rewrite skips DNS, TCP and TLS.
+  drops a rewrite under way. A press that matches both hotkeys means the narrower one (`right_ctrl`
+  rather than `ctrl`), or the plain one if neither is. `Config::bindings` turns polishing off only if
+  exactly the same presses match both. While the hotkey is held, nothing goes to the API for the
+  first 350 ms (`SETTLED`), as it may still become another one; then `Polisher::warm` opens the
+  connection with a free `GET /v1/models`, at most every 10 s, so the first rewrite skips DNS, TCP
+  and TLS.
 - **`audio.rs`** — cpal input stream opened once, then paused/resumed per dictation; follows
   default-device changes; mono mixdown in the callback. Which device that is, `mic.rs` decides,
   apart from cpal so it is tested everywhere: between dictations `recover` reopens a microphone that

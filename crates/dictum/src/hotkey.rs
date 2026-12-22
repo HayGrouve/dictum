@@ -231,6 +231,22 @@ impl Hotkey {
         self.ways().iter().any(|way| theirs.contains(way))
     }
 
+    /// Whether exactly the same key presses mean both.
+    pub fn same_presses(&self, other: &Hotkey) -> bool {
+        self.covers(other) && other.covers(self)
+    }
+
+    /// Whether this is a special case of `other`: `right_ctrl` of `ctrl`.
+    fn is_narrower_than(&self, other: &Hotkey) -> bool {
+        other.covers(self) && !self.covers(other)
+    }
+
+    /// Whether every way to press `other` is also one to press this.
+    fn covers(&self, other: &Hotkey) -> bool {
+        let ways = self.ways();
+        other.ways().iter().all(|way| ways.contains(way))
+    }
+
     /// Every set of keys to press it with: left or right Ctrl, and so on.
     fn ways(&self) -> Vec<HashSet<Key>> {
         self.combo.iter().fold(vec![HashSet::new()], |ways, m| {
@@ -495,11 +511,15 @@ impl Machine {
     }
 
     /// The hotkey that is held with nothing else, if `key` is part of it. If that could be both,
-    /// it is the plain one: what was said must not go to the LLM by mistake.
+    /// it is the narrower one (`right_ctrl` rather than `ctrl`), and the plain one if neither is:
+    /// what was said must not go to the LLM by mistake.
     fn started_by(&self, key: Key) -> Option<usize> {
-        self.hotkeys.iter().position(|(_, h)| {
+        let held = |(_, h): &(Style, Hotkey)| {
             h.contains(key) && h.satisfied_by(&self.down) && self.down.iter().all(|&k| h.contains(k))
-        })
+        };
+        let first = self.hotkeys.iter().position(held)?;
+        let narrower = |(_, h): &(Style, Hotkey)| h.is_narrower_than(&self.hotkeys[first].1);
+        Some(self.hotkeys.iter().rposition(|h| held(h) && narrower(h)).unwrap_or(first))
     }
 
     /// Whether `key` completes the plain hotkey while a polished dictation's keys are held: with
@@ -828,11 +848,10 @@ mod tests {
                 .with_polish(Some(Hotkey::parse(polish).unwrap()));
             h
         };
-        // The same keys can be both.
-        for (plain, polish) in [("ctrl", "right_ctrl"), ("right_ctrl", "ctrl")] {
-            let mut h = machine(plain, polish);
-            assert_eq!(h.act(Key::RCtrl, true), Some(Action::Start(Style::Plain)), "{plain}, {polish}");
-        }
+        // Neither is a special case of the other, and these keys can be both.
+        let mut h = machine("right_ctrl+win", "ctrl+left_win");
+        h.down(Key::RCtrl);
+        assert_eq!(h.act(Key::LMeta, true), Some(Action::Start(Style::Plain)));
         // The polish hotkey on the way to the plain one, quickly or slowly, even if the last key
         // is the hands-free key.
         for (plain, polish, first, last) in [
@@ -848,6 +867,35 @@ mod tests {
                 assert_eq!(h.act(last, true), Some(Action::Start(Style::Plain)), "{plain} after {wait} ms");
                 h.wait(1000);
                 assert_eq!(h.act(last, false), Some(Action::Stop));
+            }
+        }
+    }
+
+    /// `ctrl` with `right_ctrl` to polish: the right one polishes, as in 0.9.0. And vice versa.
+    #[test]
+    fn a_press_means_the_narrower_hotkey() {
+        use Style::{Plain, Polish};
+        for (plain, polish, presses) in [
+            ("ctrl", "right_ctrl", vec![(vec![Key::LCtrl], Plain), (vec![Key::RCtrl], Polish)]),
+            ("right_ctrl", "ctrl", vec![(vec![Key::LCtrl], Polish), (vec![Key::RCtrl], Plain)]),
+            (
+                "ctrl+win",
+                "right_ctrl+win",
+                vec![
+                    (vec![Key::LCtrl, Key::LMeta], Plain),
+                    (vec![Key::RCtrl, Key::LMeta], Polish),
+                    (vec![Key::RMeta, Key::RCtrl], Polish),
+                ],
+            ),
+        ] {
+            for (keys, style) in presses {
+                let mut h = Harness::new(plain);
+                h.m = Machine::new(Hotkey::parse(plain).unwrap(), Key::Space, Key::Escape)
+                    .with_polish(Some(Hotkey::parse(polish).unwrap()));
+                let started = keys.iter().filter_map(|&key| h.act(key, true)).last();
+                assert_eq!(started, Some(Action::Start(style)), "{plain}, {polish}: {keys:?}");
+                h.wait(1000);
+                assert_eq!(h.act(keys[0], false), Some(Action::Stop));
             }
         }
     }
@@ -975,6 +1023,11 @@ mod tests {
             assert_eq!(parse(a).overlaps(&parse(b)), same, "{a}, {b}");
             assert_eq!(parse(b).overlaps(&parse(a)), same, "{b}, {a}");
         }
+        assert!(parse("win+ctrl").same_presses(&parse("ctrl+win")));
+        assert!(!parse("ctrl").same_presses(&parse("right_ctrl")));
+        assert!(parse("right_ctrl").is_narrower_than(&parse("ctrl")));
+        assert!(!parse("ctrl").is_narrower_than(&parse("right_ctrl")));
+        assert!(!parse("ctrl").is_narrower_than(&parse("ctrl")));
     }
 
     #[test]

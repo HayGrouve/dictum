@@ -655,11 +655,8 @@ mod tests {
         assert!(hold.contains("banana") && hold.ends_with(&format!("Using {default} instead.")), "{hold}");
         assert!(polish.starts_with("Hold F14"));
         // Both on the same keys.
-        let [_, polish, ..] = old("ctrl+alt", "").controls("Ctrl+Alt", "ctrl+left_alt").unwrap();
-        assert!(
-            polish.contains("can't be the hotkey for polished prompts. Polished prompts are off."),
-            "{polish}"
-        );
+        let [_, polish, ..] = old("ctrl+alt", "").controls("Ctrl+Alt", "alt+ctrl").unwrap();
+        assert!(polish.contains("is already the dictation hotkey. Polished prompts are off."), "{polish}");
     }
 
     /// The Windows dialog has one line for each, 412 units wide: some 130 characters of Segoe UI.
@@ -680,13 +677,13 @@ mod tests {
     }
 
     #[test]
-    fn hotkeys_that_could_be_mixed_up_cannot_be_picked() {
+    fn the_same_hotkey_cannot_be_picked_twice() {
         let form = old("ctrl+alt", "");
         let mut window = Window::open(&form);
-        window.set(Field::PolishHotkey, Value::Text("right_ctrl+alt".into()));
+        window.set(Field::PolishHotkey, Value::Text("alt+ctrl".into()));
         let problem = form.read(|f| window.get(f)).unwrap_err();
         assert_eq!(problem.field, Some(Field::PolishHotkey));
-        assert!(problem.message.contains("it can be the same keys as"), "{}", problem.message);
+        assert!(problem.message.contains("is already the dictation hotkey"), "{}", problem.message);
 
         // `win+ctrl` is the preset, and the one in the file keeps its spelling.
         assert_eq!(hotkey_spec("F13+Ctrl", "ctrl+f13").unwrap(), "ctrl+f13");
