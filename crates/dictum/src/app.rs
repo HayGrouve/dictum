@@ -83,10 +83,15 @@ pub fn run() -> Result<()> {
     remove_update_leftovers();
 
     let first_run = !paths.config_file.exists();
-    let mut settings_errors = Vec::new();
+    // What is wrong with the settings: for the tray, and for a message.
+    let mut settings_errors: Vec<(String, String)> = Vec::new();
     let config = Config::load_or_create(&paths.config_file).unwrap_or_else(|e| {
         log::error!("{e:#}");
-        settings_errors.push(format!("settings not loaded, using the defaults: {}", e.root_cause()));
+        let cause = e.root_cause();
+        settings_errors.push((
+            format!("settings ignored: {cause}"),
+            format!("settings not loaded, using the defaults: {cause}"),
+        ));
         Config::default()
     });
     let (bindings, key_problems) = config.bindings();
@@ -94,7 +99,7 @@ pub fn run() -> Result<()> {
         log::warn!("{problem}");
         // One that works, if badly, is only worth a line in the log and in the settings window.
         if !problem.works {
-            settings_errors.push(problem.to_string());
+            settings_errors.push((problem.short(), problem.to_string()));
         }
     }
     log::info!(
@@ -126,8 +131,8 @@ pub fn run() -> Result<()> {
         config.indicator,
         first_run,
     );
-    if let Some(error) = settings_errors.first() {
-        activity.fail(Problem::Settings, error.clone());
+    if let Some((short, error)) = settings_errors.first() {
+        activity.fail(Problem::Settings, short.clone());
         activity.notify(notice::settings(error));
     }
     if let Some(error) = polish_error {
@@ -167,7 +172,8 @@ pub fn run() -> Result<()> {
                         // For a failed download, also why; the log has all of it.
                         let why = e.downcast_ref::<DownloadProblem>();
                         let error = why.map_or_else(|| e.to_string(), |why| format!("{e}: {why}"));
-                        board.update(|s| s.loading_failed(&error, delay));
+                        let short = why.map_or("it doesn't load", |why| why.short());
+                        board.update(|s| s.loading_failed(&error, short, delay));
                         std::thread::sleep(delay);
                         delay = (delay * 2).min(Duration::from_secs(300));
                     }
@@ -550,8 +556,8 @@ impl Controller {
             Event::SoundAgain => self.board.update(|s| s.warn(None)),
             Event::Stalled => {
                 log::error!("{} stopped sending audio", self.mic_name());
-                // The next recording opens a microphone afresh.
-                self.mic.mark_failed();
+                // The next recording opens a microphone afresh, another one if there is one.
+                self.mic.stalled(Instant::now());
                 if self.mode == Mode::HandsFree {
                     // Nobody is holding a key: end it here, with what there is.
                     self.ui.cue(Cue::Error);
@@ -668,7 +674,7 @@ impl Controller {
             log::warn!("dictation requested before the speech model is ready");
             return;
         }
-        match self.mic.start() {
+        match self.mic.start(Instant::now()) {
             Ok(rate) => {
                 self.style = style;
                 self.dictation.start(rate, style);
@@ -710,7 +716,7 @@ impl Controller {
         let session = self.dictation.session();
         // First of all, so that an Esc from now on is about this dictation.
         self.flight.takes_off(session);
-        self.mic.stop();
+        self.mic.stop(self.watch.got_audio());
         // Audio captured right before the release is still in the channel.
         while let Ok(chunk) = self.mic.chunks().try_recv() {
             let _ = self.dictation.feed(&chunk);
@@ -759,7 +765,7 @@ impl Controller {
     }
 
     fn discard(&mut self) {
-        self.mic.stop();
+        self.mic.stop(self.watch.got_audio());
         self.dictation.cancel();
         self.discard_snapshot();
         self.mode = Mode::Idle;

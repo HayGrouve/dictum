@@ -64,7 +64,10 @@ pub struct Activity {
     loading: Option<Loading>,
     /// Say when Dictum is ready: on the first run, or when somebody tried too early.
     announce_ready: bool,
+    /// As the tray shows them, so in few words.
     errors: BTreeMap<Problem, String>,
+    /// The model's error in full, for a message.
+    model_error: String,
     /// The recording under way.
     recording: Option<Style>,
     /// The session of the recording under way (or of the last one).
@@ -118,11 +121,15 @@ impl Activity {
         }
     }
 
-    /// Getting the model failed; it is tried again in `retry`.
-    pub fn loading_failed(&mut self, error: &str, retry: Duration) {
+    /// Getting the model failed; it is tried again in `retry`. `short`: the error in a few words.
+    pub fn loading_failed(&mut self, error: &str, short: &str, retry: Duration) {
         self.loading = None;
-        self.fail(Problem::Model, format!("{error}; trying again in {} s", retry.as_secs()));
-        self.notify(notice::model_failed(&format!("{error}. Trying again in {} s", retry.as_secs())));
+        self.fail(
+            Problem::Model,
+            format!("no speech model ({short}); trying again in {} s", retry.as_secs()),
+        );
+        self.model_error = format!("{error}. Trying again in {} s", retry.as_secs());
+        self.notify(notice::model_failed(&self.model_error));
         self.announce_ready = true;
     }
 
@@ -135,8 +142,8 @@ impl Activity {
     pub fn pressed_too_early(&mut self) {
         // With this, the loading message shows (it always does while downloading).
         self.announce_ready = true;
-        if let Some(error) = self.errors.get(&Problem::Model) {
-            self.notify(notice::model_failed(error));
+        if self.errors.contains_key(&Problem::Model) {
+            self.notify(notice::model_failed(&self.model_error));
         }
     }
 
@@ -303,6 +310,7 @@ impl Activity {
             },
         };
         let (status, tooltip) = self.tray(dictating.map(|(phase, _)| phase));
+        let tooltip = fitting(tooltip);
         View { status, tooltip, phase, fresh_wait: self.fresh, caption, tone }
     }
 
@@ -334,9 +342,27 @@ impl Activity {
     }
 }
 
+/// Windows has room for this many UTF-16 units in a tray icon's tooltip, and cuts off the rest.
+const TOOLTIP_MAX: usize = 127;
+
+/// The texts are written to fit; this is for what they quote (a driver's error, say).
+fn fitting(mut text: String) -> String {
+    if text.encode_utf16().count() > TOOLTIP_MAX {
+        while text.encode_utf16().count() >= TOOLTIP_MAX {
+            text.pop();
+        }
+        text.truncate(text.trim_end().len());
+        text.push('…');
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
+    use dictum_engine::model::DownloadProblem;
+
     use super::*;
+    use crate::config::Config;
 
     const PLAIN: Style = Style::Plain;
     const POLISH: Style = Style::Polish;
@@ -383,6 +409,48 @@ mod tests {
     }
 
     #[test]
+    fn every_tray_tooltip_fits() {
+        let whole = |activity: &Activity| {
+            let tooltip = view(activity).1;
+            assert!(tooltip.encode_utf16().count() <= TOOLTIP_MAX, "{tooltip}");
+            assert!(!tooltip.ends_with('…') || activity.recording.is_some(), "cut: {tooltip}");
+        };
+        // Ready, with long hotkeys.
+        let long = || "Right Ctrl+Right Shift+F13".to_string();
+        let mut activity = Activity::starting(long(), Some(long()), true, false);
+        activity.loaded();
+        whole(&activity);
+        activity.loading(Loading::Downloading { percent: 100, total_mb: 725 });
+        whole(&activity);
+        for problem in DownloadProblem::ALL {
+            activity.loading_failed(&problem.to_string(), problem.short(), Duration::from_secs(300));
+            whole(&activity);
+            assert!(view(&activity).1.ends_with("trying again in 300 s"));
+        }
+        activity.loaded();
+        activity.started(1, POLISH);
+        whole(&activity);
+        activity.stopped(POLISH);
+        assert!(view(&activity).1.len() < TOOLTIP_MAX);
+        activity.finished(1);
+        // Every key setting that can be wrong, with a reason that is long.
+        for unseen in ["fn+shift", "f21+shift", "caps_lock+shift", "ctrl+win+banana", "win+l"] {
+            let config = Config::parse(&format!(
+                "hotkey = \"{unseen}\"\nhands_free_key = \"nope\"\ncancel_key = \"nope\"\n\
+                 copy_last_hotkey = \"{unseen}\"\n[polish]\nhotkey = \"{unseen}\"\n"
+            ));
+            for problem in config.unwrap().bindings().1 {
+                activity.fail(Problem::Settings, problem.short());
+                whole(&activity);
+            }
+        }
+        // Whatever a driver says.
+        activity.fail(Problem::Microphone, "грешка 😀 ".repeat(40));
+        let tooltip = view(&activity).1;
+        assert!(tooltip.encode_utf16().count() <= TOOLTIP_MAX && tooltip.ends_with('…'), "{tooltip}");
+    }
+
+    #[test]
     fn only_what_resolves_an_error_clears_it() {
         let mut activity = idle();
         activity.fail(Problem::Polish, "no API key".into());
@@ -395,8 +463,8 @@ mod tests {
         activity.finished(1);
         assert_eq!(view(&activity), (Status::Error, "Dictum: bad line 3".into(), Phase::Hidden));
 
-        activity.loading_failed("no internet", Duration::from_secs(15));
-        assert_eq!(view(&activity).1, "Dictum: no internet; trying again in 15 s");
+        activity.loading_failed("no internet", "offline", Duration::from_secs(15));
+        assert_eq!(view(&activity).1, "Dictum: no speech model (offline); trying again in 15 s");
         activity.loading(Loading::Model);
         activity.loaded();
         assert_eq!(view(&activity).1, "Dictum: bad line 3");
@@ -435,13 +503,13 @@ mod tests {
         assert_eq!(message(&activity).as_deref(), Some("Ready. Hold fn and speak."));
 
         let mut activity = Activity::starting("fn".into(), None, true, false);
-        activity.loading_failed("no internet", Duration::from_secs(15));
+        activity.loading_failed("no internet", "offline", Duration::from_secs(15));
         activity.tick(now, false);
         assert_eq!(message(&activity).as_deref(), Some("No internet. Trying again in 15 s."));
         activity.tick(now + Duration::from_secs(20), false);
         assert_eq!(message(&activity), None);
         activity.pressed_too_early();
-        assert_eq!(message(&activity).as_deref(), Some("No internet; trying again in 15 s."));
+        assert_eq!(message(&activity).as_deref(), Some("No internet. Trying again in 15 s."));
     }
 
     #[test]

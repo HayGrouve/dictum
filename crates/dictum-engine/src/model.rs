@@ -144,6 +144,19 @@ pub enum DownloadProblem {
     Damaged,
 }
 
+impl DownloadProblem {
+    /// One of each.
+    pub const ALL: [Self; 7] = [
+        Self::Unreachable,
+        Self::Interrupted,
+        Self::Server(503),
+        Self::Connection,
+        Self::DiskFull,
+        Self::Disk,
+        Self::Damaged,
+    ];
+}
+
 impl fmt::Display for DownloadProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -159,6 +172,19 @@ impl fmt::Display for DownloadProblem {
 }
 
 impl DownloadProblem {
+    /// In two or three words, for the tray's tooltip.
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Unreachable => "no connection",
+            Self::Interrupted => "connection broke off",
+            Self::Server(_) => "server error",
+            Self::Connection => "no secure connection",
+            Self::DiskFull => "disk full",
+            Self::Disk => "folder not writable",
+            Self::Damaged => "damaged download",
+        }
+    }
+
     fn of_request(error: &ureq::Error) -> Self {
         use io::ErrorKind::*;
         match error {

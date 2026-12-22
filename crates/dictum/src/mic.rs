@@ -10,16 +10,19 @@
 //! Independent of the audio backend ([`System`]; the real one is in `audio.rs`), so this is
 //! tested everywhere.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 
-/// After the preferred microphone was there but could not be opened: when to try it again. Doubles
-/// each time, up to [`MAX_RETRY`], as opening one can interrupt other apps' audio.
-const FIRST_RETRY: Duration = Duration::from_secs(10);
+/// When to try a microphone again that is there but doesn't open. Doubles each time, up to
+/// [`MAX_RETRY`], as opening one can interrupt other apps' audio.
+const RETRY_OPEN: Duration = Duration::from_secs(10);
+/// The same for one that opened but sent no audio: finding out costs a dictation.
+const RETRY_STALLED: Duration = Duration::from_secs(60);
 const MAX_RETRY: Duration = Duration::from_secs(300);
 
 /// The system's microphones.
@@ -60,9 +63,9 @@ pub struct Mic<S: System> {
     system: S,
     preferred: String,
     live: Option<Live<S>>,
-    /// The preferred microphone is there but didn't open: not before then, and the wait after
-    /// that.
-    retry: Option<(Instant, Duration)>,
+    /// Microphones that are there but don't work, by name: when to try each again, and how long
+    /// that wait is.
+    retry: HashMap<String, (Instant, Duration)>,
     tx: Sender<Vec<f32>>,
     rx: Receiver<Vec<f32>>,
 }
@@ -71,7 +74,7 @@ impl<S: System> Mic<S> {
     /// `preferred`: empty for the system default device, otherwise part of a device name.
     pub fn with_system(system: S, preferred: &str) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
-        Self { system, preferred: preferred.trim().to_lowercase(), live: None, retry: None, tx, rx }
+        Self { system, preferred: preferred.trim().to_lowercase(), live: None, retry: HashMap::new(), tx, rx }
     }
 
     /// Mono chunks at the rate returned by [`Self::start`].
@@ -81,39 +84,39 @@ impl<S: System> Mic<S> {
 
     /// Opens the device ahead of the first dictation.
     pub fn warm_up(&mut self) {
-        if let Err(e) = self.open(Instant::now()) {
+        if let Err(e) = self.open(Instant::now(), false) {
             log::warn!("microphone not available yet: {e:#}");
         }
     }
 
     /// Starts capturing; returns the sample rate of the chunks that will follow.
-    pub fn start(&mut self) -> Result<u32> {
-        if self.has_failed() {
-            self.live = None;
-            self.open(Instant::now())?;
-        } else if self.default_changed() {
-            log::info!("default microphone changed");
-            if let Err(e) = self.open(Instant::now()) {
-                log::warn!("staying with the previous microphone: {e:#}");
-            }
+    pub fn start(&mut self, now: Instant) -> Result<u32> {
+        if !self.has_failed() {
+            self.follow_default(now);
         }
         while self.rx.try_recv().is_ok() {}
-        let live = self.live.as_ref().context("no microphone")?;
-        if let Err(e) = self.system.play(&live.stream) {
-            // The device may have gone away while paused; retry once with a fresh stream.
-            log::warn!("failed to resume microphone ({e:#}); reopening");
-            self.live = None;
-            self.open(Instant::now())?;
+        // The device may have gone away while paused: then a fresh stream, then another device.
+        for attempt in 0..3 {
+            if self.has_failed() {
+                self.live = None;
+                self.open(now, true)?;
+            }
             let live = self.live.as_ref().context("no microphone")?;
-            self.system.play(&live.stream).context("failed to start the microphone")?;
+            let Err(e) = self.system.play(&live.stream) else { return Ok(live.rate) };
+            log::warn!("failed to resume microphone ({e:#})");
+            if attempt == 0 { self.mark_failed() } else { self.stalled(now) }
         }
-        Ok(self.live.as_ref().map_or(16_000, |l| l.rate))
+        bail!("failed to start the microphone")
     }
 
-    pub fn stop(&mut self) {
-        if let Some(live) = &self.live
-            && let Err(e) = self.system.pause(&live.stream)
-        {
+    /// Ends a recording; `got_audio`: this microphone sent something, so it works.
+    pub fn stop(&mut self, got_audio: bool) {
+        let failed = self.has_failed();
+        let Some(live) = &self.live else { return };
+        if got_audio && !failed {
+            self.retry.remove(&live.name);
+        }
+        if let Err(e) = self.system.pause(&live.stream) {
             log::warn!("failed to pause microphone: {e:#}");
         }
     }
@@ -123,10 +126,19 @@ impl<S: System> Mic<S> {
         self.live.as_ref().is_none_or(|live| live.failed.load(Ordering::SeqCst))
     }
 
-    /// The device stopped sending without an error: replace it at the next chance.
-    pub fn mark_failed(&self) {
+    fn mark_failed(&self) {
         if let Some(live) = &self.live {
             live.failed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The microphone in use sends nothing (any more): the next one opened is another, if there
+    /// is one, and this one gets its next chance later.
+    pub fn stalled(&mut self, now: Instant) {
+        self.mark_failed();
+        if let Some(live) = &self.live {
+            let name = live.name.clone();
+            self.back_off(&name, now, RETRY_STALLED);
         }
     }
 
@@ -141,80 +153,100 @@ impl<S: System> Mic<S> {
     pub fn recover(&mut self, now: Instant) -> bool {
         if self.has_failed() {
             self.live = None;
-            return match self.open(now) {
-                Ok(()) => true,
-                Err(e) => {
-                    log::debug!("still no microphone: {e:#}");
-                    false
-                }
-            };
+            return self.open(now, false).is_ok();
         }
-        self.live.as_ref().is_some_and(|live| live.fallback) && self.open_preferred(now)
-    }
-
-    /// Whether the system default is another device now (e.g. a headset that was just plugged in),
-    /// if that is the one to follow.
-    fn default_changed(&self) -> bool {
-        let Some(live) = &self.live else { return false };
-        let current = || self.system.default_input().and_then(|d| self.system.id(&d));
-        self.preferred.is_empty() && current().is_some_and(|id| Some(id) != live.device_id)
-    }
-
-    /// Opens the preferred microphone, else the default one. The one in use stays if that fails.
-    fn open(&mut self, now: Instant) -> Result<()> {
-        if self.open_preferred(now) {
-            return Ok(());
-        }
-        let device = self.system.default_input().ok_or_else(|| anyhow!("no microphone found"))?;
-        let fallback = !self.preferred.is_empty();
-        if fallback {
-            log::warn!("`{}` is not available; using the default microphone", self.preferred);
-        }
-        self.switch_to(&device, fallback)
-    }
-
-    /// Whether the preferred microphone (if one is set) was there and is in use now.
-    fn open_preferred(&mut self, now: Instant) -> bool {
-        if self.preferred.is_empty() {
+        if !self.live.as_ref().is_some_and(|live| live.fallback) {
             return false;
         }
-        let device = match self.system.inputs() {
-            Ok(devices) => devices
-                .into_iter()
-                .find(|device| self.system.name(device).to_lowercase().contains(&self.preferred)),
+        let Some(device) = self.preferred_input() else { return false };
+        !self.is_waiting(&device, now) && self.switch_to(&device, false, now).is_ok()
+    }
+
+    /// Changes to the system default device if that is the one to follow and it is another now
+    /// (e.g. a headset that was just plugged in). The one in use stays if that doesn't open.
+    fn follow_default(&mut self, now: Instant) {
+        if !self.preferred.is_empty() {
+            return;
+        }
+        let Some(device) = self.system.default_input() else { return };
+        let id = self.system.id(&device);
+        let changed = id.is_some() && self.live.as_ref().is_some_and(|live| live.device_id != id);
+        if changed && !self.is_waiting(&device, now) {
+            log::info!("default microphone changed");
+            let _ = self.switch_to(&device, false, now);
+        }
+    }
+
+    /// Opens the preferred microphone, else the default one. Those that didn't work lately come
+    /// last if the user is waiting for one (`asked`), and not at all otherwise.
+    fn open(&mut self, now: Instant, asked: bool) -> Result<()> {
+        let mut devices: Vec<(S::Device, bool)> = Vec::new();
+        devices.extend(self.preferred_input().map(|device| (device, false)));
+        if let Some(device) = self.system.default_input()
+            && !devices.iter().any(|(d, _)| self.system.name(d) == self.system.name(&device))
+        {
+            devices.push((device, !self.preferred.is_empty()));
+        }
+        let (waiting, mut ready): (Vec<_>, Vec<_>) =
+            devices.into_iter().partition(|(device, _)| self.is_waiting(device, now));
+        let mut error =
+            anyhow!(if waiting.is_empty() { "no microphone found" } else { "no microphone works" });
+        if asked {
+            ready.extend(waiting);
+        }
+        for (device, fallback) in ready {
+            match self.switch_to(&device, fallback, now) {
+                Ok(()) => return Ok(()),
+                Err(e) => error = e,
+            }
+        }
+        Err(error)
+    }
+
+    /// The preferred microphone, if one is set and there.
+    fn preferred_input(&mut self) -> Option<S::Device> {
+        if self.preferred.is_empty() && self.retry.is_empty() {
+            return None;
+        }
+        let devices = match self.system.inputs() {
+            Ok(devices) => devices,
             Err(e) => {
                 log::debug!("failed to list microphones: {e:#}");
-                return false;
+                return None;
             }
         };
-        let Some(device) = device else {
-            // Unplugged: once it is back, it gets a fresh chance.
-            self.retry = None;
-            return false;
-        };
-        if self.retry.is_some_and(|(at, _)| now < at) {
-            return false;
-        }
-        match self.switch_to(&device, false) {
-            Ok(()) => {
-                self.retry = None;
-                true
-            }
-            Err(e) => {
-                let wait = self.retry.map_or(FIRST_RETRY, |(_, wait)| wait);
-                log::warn!("{} doesn't open: {e:#}", self.system.name(&device));
-                self.retry = Some((now + wait, (wait * 2).min(MAX_RETRY)));
-                false
-            }
-        }
+        // One that was unplugged gets a fresh chance once it is back.
+        let names: Vec<String> = devices.iter().map(|device| self.system.name(device)).collect();
+        self.retry.retain(|name, _| names.contains(name));
+        let preferred =
+            |name: &String| !self.preferred.is_empty() && name.to_lowercase().contains(&self.preferred);
+        let index = names.iter().position(preferred)?;
+        devices.into_iter().nth(index)
+    }
+
+    fn is_waiting(&self, device: &S::Device, now: Instant) -> bool {
+        self.retry.get(&self.system.name(device)).is_some_and(|(at, _)| now < *at)
+    }
+
+    /// `name` doesn't work: leaves it alone for a while, the longer the more often that happens.
+    fn back_off(&mut self, name: &str, now: Instant, first: Duration) {
+        let wait = self.retry.get(name).map_or(first, |(_, wait)| (*wait * 2).min(MAX_RETRY));
+        self.retry.insert(name.to_string(), (now + wait, wait));
     }
 
     /// Opens `device` and, only if that worked, lets go of the one in use.
-    fn switch_to(&mut self, device: &S::Device, fallback: bool) -> Result<()> {
+    fn switch_to(&mut self, device: &S::Device, fallback: bool, now: Instant) -> Result<()> {
         let failed = Arc::new(AtomicBool::new(false));
-        let (stream, rate) = self.system.open(device, self.tx.clone(), failed.clone())?;
         let (name, device_id) = (self.system.name(device), self.system.id(device));
-        log::info!("microphone: {name} ({rate} Hz)");
+        let (stream, rate) = self.system.open(device, self.tx.clone(), failed.clone()).inspect_err(|e| {
+            // Said once, not at every attempt.
+            let level = if self.retry.contains_key(&name) { log::Level::Debug } else { log::Level::Warn };
+            log::log!(level, "{name} doesn't open: {e:#}");
+            self.back_off(&name, now, RETRY_OPEN);
+        })?;
+        let instead =
+            if fallback { format!(", as `{}` is not available", self.preferred) } else { String::new() };
+        log::info!("microphone: {name} ({rate} Hz){instead}");
         self.live = Some(Live { stream, rate, device_id, name, fallback, failed });
         Ok(())
     }
@@ -233,6 +265,8 @@ mod tests {
         plugged: Vec<&'static str>,
         /// Those that are listed but can't be opened.
         broken: Vec<&'static str>,
+        /// Those that open but can't be started.
+        mute: Vec<&'static str>,
         /// Streams that exist now.
         open: Vec<&'static str>,
         /// Every attempt to open one.
@@ -287,7 +321,8 @@ mod tests {
             Ok((Stream(device, self.clone()), 48_000))
         }
         fn play(&self, stream: &Stream) -> Result<()> {
-            let there = self.0.borrow().plugged.contains(&stream.0);
+            let world = self.0.borrow();
+            let there = world.plugged.contains(&stream.0) && !world.mute.contains(&stream.0);
             there.then_some(()).ok_or_else(|| anyhow!("device gone"))
         }
         fn pause(&self, _: &Stream) -> Result<()> {
@@ -334,7 +369,7 @@ mod tests {
         // At 0, 12, 33, 75, 156 and 318 s: ever more rarely, not every 3 s.
         assert_eq!(tries(&system), 6);
         assert_eq!(system.0.borrow().fewest, None, "the working one was never closed");
-        assert_eq!(mic.start().unwrap(), 48_000);
+        assert_eq!(mic.start(start).unwrap(), 48_000);
 
         // Plugged in again, it is tried at once.
         let later = start + Duration::from_secs(600);
@@ -357,16 +392,86 @@ mod tests {
         assert!(mic.recover(now));
         assert_eq!(mic.device_name(), Some("Built-in"));
 
-        // Unplugged without an error: noticed when starting.
+        // Unplugged without an error: noticed when starting. The other one is tried although it
+        // didn't open a moment ago: there is nothing else.
         system.0.borrow_mut().plugged.remove(0);
         system.0.borrow_mut().broken.clear();
-        mic.retry = None;
-        mic.start().unwrap();
+        mic.start(now).unwrap();
         assert_eq!(mic.device_name(), Some("Blue Yeti"));
 
         system.0.borrow_mut().plugged.clear();
-        assert!(mic.start().is_err());
+        assert!(mic.start(now).is_err());
         assert!(mic.has_failed() && !mic.recover(now));
+    }
+
+    #[test]
+    fn a_microphone_that_opens_but_sends_nothing_gives_way_to_the_default() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let (mut mic, system) = mic("yeti", &["Built-in", "Blue Yeti"]);
+        mic.start(start).unwrap();
+        mic.stalled(at(5));
+        mic.stop(false);
+        assert!(mic.recover(at(6)));
+        // The next dictations work, and nothing changes under them for a while.
+        for secs in [7, 30, 60] {
+            assert!(!mic.recover(at(secs)));
+            mic.start(at(secs)).unwrap();
+            assert_eq!(mic.device_name(), Some("Built-in"));
+            mic.stop(true);
+        }
+        // It gets another chance, and after failing again, one twice as late.
+        assert!(mic.recover(at(66)));
+        assert_eq!(mic.device_name(), Some("Blue Yeti"));
+        mic.start(at(70)).unwrap();
+        mic.stalled(at(75));
+        mic.stop(false);
+        mic.start(at(76)).unwrap();
+        assert_eq!(mic.device_name(), Some("Built-in"), "also without `recover` in between");
+        mic.stop(true);
+        assert!(!mic.recover(at(75 + 119)) && mic.recover(at(75 + 120)));
+        // Once it has worked, the past is forgotten.
+        mic.start(at(200)).unwrap();
+        mic.stop(true);
+        assert!(mic.retry.is_empty());
+        assert_eq!(system.0.borrow().open, ["Blue Yeti"]);
+    }
+
+    #[test]
+    fn a_microphone_that_opens_but_does_not_start_gives_way_too() {
+        let now = Instant::now();
+        let (mut mic, system) = mic("yeti", &["Built-in", "Blue Yeti"]);
+        system.0.borrow_mut().mute.push("Blue Yeti");
+        mic.start(now).unwrap();
+        assert_eq!(mic.device_name(), Some("Built-in"));
+        // Nothing works: an error, and the next start tries again.
+        system.0.borrow_mut().mute.push("Built-in");
+        assert!(mic.start(now).is_err());
+        assert!(mic.has_failed());
+        system.0.borrow_mut().mute.clear();
+        mic.start(now).unwrap();
+    }
+
+    #[test]
+    fn when_no_microphone_opens_the_attempts_get_rarer() {
+        let start = Instant::now();
+        for preferred in ["yeti", ""] {
+            let (mut mic, system) = mic(preferred, &[]);
+            system.0.borrow_mut().plugged = vec!["Built-in", "Blue Yeti"];
+            system.0.borrow_mut().broken = vec!["Built-in", "Blue Yeti"];
+            for secs in (0..600).step_by(3) {
+                assert!(!mic.recover(start + Duration::from_secs(secs)));
+            }
+            let tries = |name| system.0.borrow().attempts.iter().filter(|a| **a == name).count();
+            assert_eq!(tries("Built-in"), 6);
+            assert_eq!(tries("Blue Yeti"), if preferred.is_empty() { 0 } else { 6 });
+            // Pressing the hotkey tries at once, though.
+            let later = start + Duration::from_secs(600);
+            assert!(mic.start(later).is_err());
+            assert_eq!(tries("Built-in"), 7);
+            system.0.borrow_mut().broken.clear();
+            mic.start(later).unwrap();
+        }
     }
 
     #[test]
@@ -374,10 +479,10 @@ mod tests {
         let (mut mic, system) = mic("", &["Built-in"]);
         system.0.borrow_mut().plugged.insert(0, "Headset");
         system.0.borrow_mut().broken.push("Headset");
-        mic.start().unwrap();
+        mic.start(Instant::now()).unwrap();
         assert_eq!(mic.device_name(), Some("Built-in"));
         system.0.borrow_mut().broken.clear();
-        mic.start().unwrap();
+        mic.start(Instant::now() + RETRY_OPEN).unwrap();
         assert_eq!(mic.device_name(), Some("Headset"));
         assert_eq!(system.0.borrow().open, ["Headset"]);
     }
