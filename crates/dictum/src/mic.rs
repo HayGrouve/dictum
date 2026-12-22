@@ -21,9 +21,15 @@ use crossbeam_channel::{Receiver, Sender};
 /// When to try a microphone again that is there but doesn't open. Doubles each time, up to
 /// [`MAX_RETRY`], as opening one can interrupt other apps' audio.
 const RETRY_OPEN: Duration = Duration::from_secs(10);
-/// The same for one that opened but sent no audio: finding out costs a dictation.
+/// The same for one that opened but sent nothing: finding out costs a dictation.
 const RETRY_STALLED: Duration = Duration::from_secs(60);
 const MAX_RETRY: Duration = Duration::from_secs(300);
+/// A recording this long without a single chunk of audio, not even silence, is enough to give up
+/// on a microphone. (A headset may need a second to switch its microphone on; if it needs more,
+/// what was said meanwhile is lost anyway, and it gets another chance.)
+const NOTHING: Duration = Duration::from_secs(1);
+/// Two in a row are enough from this length on: a tap is over before any microphone delivers.
+const NOTHING_TWICE: Duration = Duration::from_millis(250);
 
 /// The system's microphones.
 pub trait System {
@@ -54,6 +60,8 @@ struct Live<S: System> {
     name: String,
     /// This one only stands in for the preferred microphone.
     fallback: bool,
+    /// The last recording was too short to tell why it had no audio.
+    suspect: bool,
     /// The device is gone. Each stream has its own, so a late error of the previous one can't
     /// condemn the stream that replaced it.
     failed: Arc<AtomicBool>,
@@ -66,6 +74,8 @@ pub struct Mic<S: System> {
     /// Microphones that are there but don't work, by name: when to try each again, and how long
     /// that wait is.
     retry: HashMap<String, (Instant, Duration)>,
+    /// When the current (or last) recording started.
+    started: Instant,
     tx: Sender<Vec<f32>>,
     rx: Receiver<Vec<f32>>,
 }
@@ -74,7 +84,15 @@ impl<S: System> Mic<S> {
     /// `preferred`: empty for the system default device, otherwise part of a device name.
     pub fn with_system(system: S, preferred: &str) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
-        Self { system, preferred: preferred.trim().to_lowercase(), live: None, retry: HashMap::new(), tx, rx }
+        Self {
+            system,
+            preferred: preferred.trim().to_lowercase(),
+            live: None,
+            retry: HashMap::new(),
+            started: Instant::now(),
+            tx,
+            rx,
+        }
     }
 
     /// Mono chunks at the rate returned by [`Self::start`].
@@ -95,6 +113,7 @@ impl<S: System> Mic<S> {
             self.follow_default(now);
         }
         while self.rx.try_recv().is_ok() {}
+        self.started = now;
         // The device may have gone away while paused: then a fresh stream, then another device.
         for attempt in 0..3 {
             if self.has_failed() {
@@ -109,15 +128,31 @@ impl<S: System> Mic<S> {
         bail!("failed to start the microphone")
     }
 
-    /// Ends a recording; `got_audio`: this microphone sent something, so it works.
-    pub fn stop(&mut self, got_audio: bool) {
+    /// Ends a recording. `got_audio`: something arrived, if only silence, so this microphone
+    /// works. One that sent nothing at all is given up like one that stalled, see [`NOTHING`].
+    pub fn stop(&mut self, got_audio: bool, now: Instant) {
         let failed = self.has_failed();
-        let Some(live) = &self.live else { return };
-        if got_audio && !failed {
-            self.retry.remove(&live.name);
-        }
+        let lasted = now.saturating_duration_since(self.started);
+        let Some(live) = &mut self.live else { return };
         if let Err(e) = self.system.pause(&live.stream) {
             log::warn!("failed to pause microphone: {e:#}");
+        }
+        // What came at the very end is still on its way to the caller.
+        let got_audio = got_audio || !self.rx.is_empty();
+        if failed {
+            return;
+        }
+        if got_audio {
+            live.suspect = false;
+            self.retry.remove(&live.name);
+        } else if lasted >= NOTHING || (lasted >= NOTHING_TWICE && live.suspect) {
+            log::warn!(
+                "{} sent no audio; the next recording uses another microphone, if there is one",
+                live.name
+            );
+            self.stalled(now);
+        } else if lasted >= NOTHING_TWICE {
+            live.suspect = true;
         }
     }
 
@@ -247,7 +282,7 @@ impl<S: System> Mic<S> {
         let instead =
             if fallback { format!(", as `{}` is not available", self.preferred) } else { String::new() };
         log::info!("microphone: {name} ({rate} Hz){instead}");
-        self.live = Some(Live { stream, rate, device_id, name, fallback, failed });
+        self.live = Some(Live { stream, rate, device_id, name, fallback, suspect: false, failed });
         Ok(())
     }
 }
@@ -411,30 +446,69 @@ mod tests {
         let (mut mic, system) = mic("yeti", &["Built-in", "Blue Yeti"]);
         mic.start(start).unwrap();
         mic.stalled(at(5));
-        mic.stop(false);
+        mic.stop(false, at(5));
         assert!(mic.recover(at(6)));
         // The next dictations work, and nothing changes under them for a while.
         for secs in [7, 30, 60] {
             assert!(!mic.recover(at(secs)));
             mic.start(at(secs)).unwrap();
             assert_eq!(mic.device_name(), Some("Built-in"));
-            mic.stop(true);
+            mic.stop(true, at(secs + 1));
         }
         // It gets another chance, and after failing again, one twice as late.
         assert!(mic.recover(at(66)));
         assert_eq!(mic.device_name(), Some("Blue Yeti"));
         mic.start(at(70)).unwrap();
         mic.stalled(at(75));
-        mic.stop(false);
+        mic.stop(false, at(75));
         mic.start(at(76)).unwrap();
         assert_eq!(mic.device_name(), Some("Built-in"), "also without `recover` in between");
-        mic.stop(true);
+        mic.stop(true, at(77));
         assert!(!mic.recover(at(75 + 119)) && mic.recover(at(75 + 120)));
         // Once it has worked, the past is forgotten.
         mic.start(at(200)).unwrap();
-        mic.stop(true);
+        mic.stop(true, at(201));
         assert!(mic.retry.is_empty());
         assert_eq!(system.0.borrow().open, ["Blue Yeti"]);
+    }
+
+    #[test]
+    fn short_dictations_without_any_audio_fall_back_too() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let record = |mic: &mut Mic<Fake>, from: u64, ms: u64, got_audio: bool| {
+            mic.start(at(from)).unwrap();
+            let name = mic.device_name().unwrap().to_string();
+            mic.stop(got_audio, at(from + ms));
+            name
+        };
+        // One of a second is enough...
+        let (mut mic1, _) = mic("yeti", &["Built-in", "Blue Yeti"]);
+        assert_eq!(record(&mut mic1, 0, 1500, false), "Blue Yeti");
+        assert_eq!(record(&mut mic1, 3000, 1500, true), "Built-in");
+        // ...or two shorter ones, but accidental taps say nothing.
+        let (mut mic2, _) = mic("yeti", &["Built-in", "Blue Yeti"]);
+        for from in [0, 500, 1000] {
+            assert_eq!(record(&mut mic2, from, 100, false), "Blue Yeti");
+        }
+        assert_eq!(record(&mut mic2, 2000, 600, false), "Blue Yeti");
+        assert_eq!(record(&mut mic2, 3000, 600, false), "Blue Yeti");
+        assert_eq!(record(&mut mic2, 4000, 600, true), "Built-in");
+        // Silence is audio, and so is what arrived right at the end; and one empty recording
+        // between good ones (a headset waking up) is forgiven.
+        let (mut mic3, _) = mic("yeti", &["Built-in", "Blue Yeti"]);
+        for from in [0, 10_000, 20_000] {
+            assert_eq!(record(&mut mic3, from, 600, false), "Blue Yeti");
+            assert_eq!(record(&mut mic3, from + 2000, 5000, true), "Blue Yeti");
+        }
+        mic3.start(at(40_000)).unwrap();
+        mic3.tx.send(vec![0.0; 480]).unwrap();
+        mic3.stop(false, at(42_000));
+        assert_eq!(record(&mut mic3, 43_000, 600, true), "Blue Yeti");
+        // With nothing else there, it is simply opened again.
+        let (mut mic4, _) = mic("", &["Built-in"]);
+        assert_eq!(record(&mut mic4, 0, 1500, false), "Built-in");
+        assert_eq!(record(&mut mic4, 2000, 1500, true), "Built-in");
     }
 
     #[test]

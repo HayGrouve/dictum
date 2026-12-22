@@ -75,6 +75,18 @@ pub fn was_silent(name: &str) -> Notice {
     problem(silent(name))
 }
 
+/// Not even silence arrives from the microphone `name` while the hotkey is held.
+pub fn no_audio(name: &str) -> String {
+    format!("No audio comes from {}. Is it connected?", short(name))
+}
+
+pub fn had_no_audio(name: &str) -> Notice {
+    problem(format!(
+        "No audio came from {}, so nothing was recorded. Try again, or check that it is connected.",
+        short(name)
+    ))
+}
+
 /// The microphone went away while the hotkey is held.
 pub fn microphone_lost() -> String {
     "The microphone stopped working. Release to insert what you said until then.".into()

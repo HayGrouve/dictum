@@ -89,7 +89,7 @@ pub fn run() -> Result<()> {
         log::error!("{e:#}");
         let cause = e.root_cause();
         settings_errors.push((
-            format!("settings ignored: {cause}"),
+            activity::settings_ignored(&e),
             format!("settings not loaded, using the defaults: {cause}"),
         ));
         Config::default()
@@ -118,7 +118,7 @@ pub fn run() -> Result<()> {
             }
             Err(e) => {
                 log::error!("polish hotkey {hotkey} inserts plain text: {e:#}");
-                polish_error = Some(format!("polish unavailable ({e})"));
+                polish_error = Some(activity::polish_unavailable(&e));
                 None
             }
         },
@@ -570,7 +570,7 @@ impl Controller {
                     let warning = if self.watch.got_audio() {
                         notice::microphone_lost()
                     } else {
-                        notice::silent(&self.mic_name())
+                        notice::no_audio(&self.mic_name())
                     };
                     self.board.update(|s| s.warn(Some(warning)));
                 }
@@ -619,7 +619,7 @@ impl Controller {
 
     fn on_action(&mut self, action: Action) {
         match action {
-            // A longer hotkey completed right after the start: same recording, other style.
+            // The keys pressed became the other hotkey: same recording, other style.
             Action::Start(style) if self.dictation.is_recording() => {
                 self.style = style;
                 self.dictation.set_style(style);
@@ -627,6 +627,8 @@ impl Controller {
                 self.board.update(|s| s.restyled(shown));
                 if style == Style::Polish {
                     self.warm_at.get_or_insert_with(|| Instant::now() + WARM_AFTER);
+                } else {
+                    self.warm_at = None;
                 }
                 log::debug!("switched to {style:?}");
             }
@@ -695,7 +697,7 @@ impl Controller {
                 self.ui.reset_hotkey();
                 self.ui.cue(Cue::Error);
                 self.board.update(|s| {
-                    s.fail(Problem::Microphone, format!("microphone unavailable ({e})"));
+                    s.fail(Problem::Microphone, activity::microphone_unavailable(&e));
                     s.notify(notice::no_microphone(&e.to_string()));
                 });
             }
@@ -716,9 +718,10 @@ impl Controller {
         let session = self.dictation.session();
         // First of all, so that an Esc from now on is about this dictation.
         self.flight.takes_off(session);
-        self.mic.stop(self.watch.got_audio());
+        self.mic.stop(self.watch.got_audio(), Instant::now());
         // Audio captured right before the release is still in the channel.
         while let Ok(chunk) = self.mic.chunks().try_recv() {
+            self.watch.audio(&chunk, Instant::now());
             let _ = self.dictation.feed(&chunk);
         }
         let recorded = self.dictation.recorded();
@@ -743,8 +746,10 @@ impl Controller {
             Ok(Stopped::NoSpeech) => {
                 self.ui.cue(Cue::Cancel);
                 log::info!("recorded {:.1}s{kind} without speech", recorded.as_secs_f64());
-                if self.watch.was_silent(Instant::now()) {
-                    let name = self.mic_name();
+                let name = self.mic_name();
+                if !self.watch.got_audio() {
+                    self.board.notify(notice::had_no_audio(&name));
+                } else if self.watch.was_silent(Instant::now()) {
                     self.board.notify(notice::was_silent(&name));
                 }
             }
@@ -765,7 +770,7 @@ impl Controller {
     }
 
     fn discard(&mut self) {
-        self.mic.stop(self.watch.got_audio());
+        self.mic.stop(self.watch.got_audio(), Instant::now());
         self.dictation.cancel();
         self.discard_snapshot();
         self.mode = Mode::Idle;

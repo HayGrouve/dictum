@@ -68,8 +68,8 @@ fn messages() -> Vec<(&'static str, Tone, String)> {
         notice(
             "model-failed",
             notice::model_failed(
-                "could not download the speech model: no connection to huggingface.co; check your \
-                 internet connection. Trying again in 15 s",
+                "could not download the speech model: the server can't be reached; check your internet \
+                 connection. Trying again in 15 s",
             ),
         ),
         notice(
@@ -81,6 +81,8 @@ fn messages() -> Vec<(&'static str, Tone, String)> {
         notice("no-microphone", notice::no_microphone("no microphone found")),
         ("silent", Tone::Problem, notice::silent("Microphone (Blue Yeti)")),
         ("silent-cyrillic", Tone::Problem, notice::silent("Микрофон (Слушалки Jabra Evolve2 65)")),
+        ("no-audio", Tone::Problem, notice::no_audio("Микрофон (Слушалки Jabra Evolve2 65)")),
+        notice("had-no-audio", notice::had_no_audio("Микрофон (Слушалки Jabra Evolve2 65)")),
         ("microphone-lost", Tone::Problem, notice::microphone_lost()),
         notice("not-inserted", notice::not_inserted(false, &tray)),
         notice("not-inserted-hotkey", notice::not_inserted(false, &hotkey)),
