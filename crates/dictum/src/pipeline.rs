@@ -1228,7 +1228,11 @@ mod tests {
         let speech = jfk();
         // A short pause after "Americans" → speculation starts and blocks.
         feed(&mut rig.dictation, &jfk_until(2.4));
-        std::thread::sleep(Duration::from_millis(50));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rig.calls.speculative.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the speculation never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         feed(&mut rig.dictation, &speech[16_000 * 3..16_000 * 5]); // keeps talking, releases
         rig.dictation.stop(Instant::now()).unwrap();
         // The blocked speculation must be interrupted so the final text still arrives.
