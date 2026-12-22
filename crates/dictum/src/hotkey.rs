@@ -378,7 +378,8 @@ pub enum Style {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// A hotkey pressed: start recording (hold-to-talk). Sent again with the new style when a
-    /// longer hotkey is completed right after a shorter one it contains (`fn`, then `fn+shift`).
+    /// longer hotkey is completed right after a shorter one it contains (`fn`, then `fn+shift`),
+    /// or the plain one at any time after the polish one.
     Start(Style),
     /// Hotkey released (or pressed again in hands-free mode): transcribe and insert.
     Stop,
@@ -417,6 +418,9 @@ enum State {
 /// Another key pressed this soon after the hotkey means it was a different shortcut
 /// (e.g. Ctrl+Win+Right to switch desktops), not dictation.
 const SHORTCUT_WINDOW: Duration = Duration::from_millis(300);
+/// Once a dictation has lasted this long, past [`SHORTCUT_WINDOW`] with some room for the key's
+/// way here, its hotkey is unlikely to become another. Nothing goes to the LLM's API before.
+pub const SETTLED: Duration = Duration::from_millis(350);
 
 pub struct Machine {
     /// The plain hotkey first, then the polish hotkey if there is one.
@@ -498,6 +502,19 @@ impl Machine {
         })
     }
 
+    /// Whether `key` completes the plain hotkey while a polished dictation's keys are held: with
+    /// `ctrl+shift+win` and, to polish, `ctrl+win`, that is Shift after Ctrl and Win. A hands-free
+    /// key still down from its tap doesn't matter.
+    fn completes_plain(&self, key: Key) -> bool {
+        let plain = &self.hotkeys[0].1;
+        let held_before = |m: &KeyMatch| self.down.iter().any(|&k| k != key && m.matches(k));
+        self.active != 0
+            && plain.contains(key)
+            && plain.satisfied_by(&self.down)
+            && !plain.combo.iter().all(held_before)
+            && self.down.iter().all(|k| plain.contains(*k) || self.swallowed.contains(k))
+    }
+
     /// Drops keys the platform reports as no longer held (missed key-up events, e.g. after the
     /// secure desktop or a lock screen took the keyboard).
     pub fn resync(&mut self, is_down: impl Fn(Key) -> bool) {
@@ -552,6 +569,14 @@ impl Machine {
                 _ => return self.swallow(key, Action::CopyLast),
             }
         }
+        // However late, and whatever else the key does: what is meant to stay here must not go to
+        // the LLM. (Once hands-free and released, the keys only end the dictation.)
+        if matches!(self.state, State::Holding { .. } | State::HandsFree { released: false })
+            && self.completes_plain(key)
+        {
+            self.active = 0;
+            return self.act(Action::Start(self.hotkeys[0].0), false);
+        }
         match self.state {
             State::Idle => {
                 // On its own only: Ctrl+Esc and the like belong to the system. The key is hidden
@@ -566,12 +591,6 @@ impl Machine {
                 }
             }
             State::Holding { since } => {
-                // The plain hotkey completed after all (`right_ctrl` polishes, and Win makes it
-                // `ctrl+win`): however late, and whatever else the key does, it is a plain one.
-                if self.active != 0 && self.started_by(key) == Some(0) {
-                    self.active = 0;
-                    return self.act(Action::Start(self.hotkeys[0].0), false);
-                }
                 if self.current().contains(key) {
                     return Outcome::default();
                 }
@@ -831,6 +850,111 @@ mod tests {
                 assert_eq!(h.act(last, false), Some(Action::Stop));
             }
         }
+    }
+
+    /// `ctrl+shift+win` dictates and `ctrl+win` polishes.
+    fn polish_within_plain() -> Harness {
+        let mut h = Harness::new("ctrl+shift+win");
+        h.m = Machine::new(Hotkey::parse("ctrl+shift+win").unwrap(), Key::Space, Key::Escape)
+            .with_polish(Some(Hotkey::parse("ctrl+win").unwrap()));
+        h
+    }
+
+    #[test]
+    fn a_polish_hotkey_within_the_plain_one_works() {
+        let (ctrl, win) = (Key::LCtrl, Key::LMeta);
+        for keys in [[ctrl, win], [win, ctrl]] {
+            for release in [[ctrl, win], [win, ctrl]] {
+                // Held, for however long.
+                for wait in [260, 3000] {
+                    let mut h = polish_within_plain();
+                    assert_eq!(h.act(keys[0], true), None);
+                    assert_eq!(h.act(keys[1], true), Some(Action::Start(Style::Polish)));
+                    h.wait(wait);
+                    assert_eq!(h.act(release[0], false), Some(Action::Stop));
+                    assert_eq!(h.act(release[1], false), None);
+                }
+                // Hands-free, ended by the same hotkey.
+                let mut h = polish_within_plain();
+                h.down(keys[0]);
+                h.down(keys[1]);
+                h.wait(500);
+                assert_eq!(
+                    h.down(Key::Space),
+                    Outcome { action: Some(Action::LockHandsFree), swallow: true }
+                );
+                assert_eq!(h.act(Key::Space, false), None);
+                assert_eq!(h.act(release[0], false), None);
+                assert_eq!(h.act(release[1], false), None);
+                h.wait(5000);
+                assert_eq!(h.act(keys[0], true), None);
+                assert_eq!(h.act(keys[1], true), Some(Action::Stop));
+                h.up(release[0]);
+                h.up(release[1]);
+                // Cancelled.
+                h.down(keys[0]);
+                assert_eq!(h.act(keys[1], true), Some(Action::Start(Style::Polish)));
+                h.wait(500);
+                assert_eq!(h.down(Key::Escape), Outcome { action: Some(Action::Cancel), swallow: true });
+                h.up(Key::Escape);
+                assert_eq!(h.act(release[0], false), None);
+                assert_eq!(h.act(release[1], false), None);
+            }
+        }
+    }
+
+    #[test]
+    fn completing_the_plain_hotkey_is_plain_in_any_order() {
+        let (ctrl, shift, win) = (Key::LCtrl, Key::LShift, Key::LMeta);
+        let orders = [
+            [ctrl, shift, win],
+            [ctrl, win, shift],
+            [shift, ctrl, win],
+            [shift, win, ctrl],
+            [win, ctrl, shift],
+            [win, shift, ctrl],
+        ];
+        for press in orders {
+            for release in orders {
+                for wait in [20, 290, 310, 4000] {
+                    let mut h = polish_within_plain();
+                    let mut last = None;
+                    for key in press {
+                        h.wait(wait);
+                        last = h.act(key, true);
+                    }
+                    assert_eq!(last, Some(Action::Start(Style::Plain)), "{press:?}, {wait} ms apart");
+                    h.wait(500);
+                    let released: Vec<_> = release.iter().map(|&key| h.act(key, false)).collect();
+                    assert_eq!(released, [Some(Action::Stop), None, None], "{press:?}, {release:?}");
+                }
+            }
+        }
+        // Also with the hands-free key tapped first, and even if that is still down.
+        for space_up in [true, false] {
+            let mut h = polish_within_plain();
+            h.down(ctrl);
+            assert_eq!(h.act(win, true), Some(Action::Start(Style::Polish)));
+            h.wait(400);
+            assert_eq!(h.act(Key::Space, true), Some(Action::LockHandsFree));
+            if space_up {
+                h.up(Key::Space);
+            }
+            assert_eq!(h.act(shift, true), Some(Action::Start(Style::Plain)));
+            for key in [Key::Space, shift, win, ctrl] {
+                assert_eq!(h.act(key, false), None);
+            }
+            h.down(ctrl);
+            h.down(shift);
+            assert_eq!(h.act(win, true), Some(Action::Stop));
+        }
+        // Another shortcut stays one, though it has all keys of the plain hotkey.
+        let mut h = Harness::new("ctrl+alt");
+        h.m = Machine::new(Hotkey::parse("ctrl+alt").unwrap(), Key::Space, Key::Escape)
+            .with_polish(Some(Hotkey::parse("ctrl+shift").unwrap()));
+        h.down(ctrl);
+        assert_eq!(h.act(shift, true), Some(Action::Start(Style::Polish)));
+        assert_eq!(h.act(Key::LAlt, true), Some(Action::Abort));
     }
 
     #[test]

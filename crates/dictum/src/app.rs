@@ -430,9 +430,9 @@ enum Mode {
 
 /// Taps shorter than this are treated as accidental.
 const MIN_HOLD: Duration = Duration::from_millis(250);
-/// A polished dictation pre-connects to the API once it has lasted this long: past the 300 ms in
-/// which the hotkey can still turn out to be part of another shortcut (Option+E and the like).
-const WARM_AFTER: Duration = Duration::from_millis(350);
+/// A polished dictation pre-connects to the API once it has lasted this long: its hotkey can turn
+/// out to be part of another shortcut (Option+E and the like).
+const WARM_AFTER: Duration = crate::hotkey::SETTLED;
 /// How often to look for a working (or the preferred) microphone between recordings.
 const RECOVER_EVERY: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(100);

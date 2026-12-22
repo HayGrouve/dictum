@@ -287,17 +287,16 @@ impl Config {
         let polish = match self.polish.hotkey.trim() {
             "" => None,
             spec => match usable(spec, |h| h.refusal(os, hands_free, cancel)) {
-                // Dictations meant to stay here must not go to the LLM, so the plain one wins.
-                Ok(polish) | Err((Some(polish), _))
-                    if polish.overlaps(&hotkey) || polish.is_part_of(&hotkey) =>
-                {
-                    let cant = format!("{polish} can't be the hotkey for polished prompts");
+                // Dictations meant to stay here must not go to the LLM, so the plain one wins. (If
+                // one is only part of the other, the keys held tell which: `hotkey::Machine`.)
+                Ok(polish) | Err((Some(polish), _)) if polish.overlaps(&hotkey) => {
                     let message = if polish == hotkey {
                         format!("{polish} is already the dictation hotkey.")
-                    } else if polish.overlaps(&hotkey) {
-                        format!("{cant}: it can be the same keys as {hotkey}, the dictation hotkey.")
                     } else {
-                        format!("{cant}: it is part of {hotkey}, the dictation hotkey.")
+                        format!(
+                            "{polish} can't be the hotkey for polished prompts: it can be the same keys as \
+                             {hotkey}, the dictation hotkey."
+                        )
                     };
                     add(KeySetting::PolishHotkey, message, "Polished prompts are off.".into(), false);
                     None
@@ -718,6 +717,8 @@ vocabulary = []
 # bullet points. The text is sent to Anthropic's API; audio never leaves this computer.
 [polish]
 # Empty turns it off. Examples: "right_option", "right_cmd", "fn+shift" (macOS), "right_ctrl".
+# It may be part of the hotkey above, or contain it: with "ctrl+shift+win" above and "ctrl+win"
+# here, adding Shift makes it a normal dictation.
 hotkey = ""
 
 # Anthropic API key (console.anthropic.com). Empty: the ANTHROPIC_API_KEY environment variable.
@@ -862,8 +863,7 @@ mod tests {
                 ("ctrl+win", "win+ctrl", "is already the dictation hotkey."),
                 ("right_ctrl", "ctrl", "it can be the same keys as"),
                 ("ctrl", "right_ctrl", "it can be the same keys as"),
-                ("ctrl+alt+space", "ctrl+alt", "it is part of"),
-                ("ctrl+alt+f9", "alt+ctrl", "it is part of"),
+                ("right_ctrl+win", "ctrl+left_win", "it can be the same keys as"),
             ] {
                 let (bindings, problems) =
                     on(os, &format!("hotkey = \"{hotkey}\"\n[polish]\nhotkey = \"{polish}\"\n"));
@@ -872,10 +872,24 @@ mod tests {
                 let problem = problems.iter().find(|p| p.setting == KeySetting::PolishHotkey).unwrap();
                 assert!(!problem.works && problem.message.contains(why), "{problem}");
             }
-            // The other way round is fine: more keys, pressed on purpose.
+            // One within the other is fine, either way round.
+            for (hotkey, polish) in [
+                ("ctrl+shift+win", "ctrl+win"),
+                ("ctrl+alt+f9", "alt+ctrl"),
+                ("ctrl+win", "right_ctrl"),
+                ("ctrl+alt", "ctrl+alt+shift"),
+                ("ctrl+win", "ctrl+win+alt"),
+            ] {
+                let (bindings, problems) =
+                    on(os, &format!("hotkey = \"{hotkey}\"\n[polish]\nhotkey = \"{polish}\"\n"));
+                assert_eq!((bindings.hotkey, bindings.polish), (key(hotkey), Some(key(polish))));
+                assert!(problems.is_empty(), "{hotkey}, {polish}: {problems:?}");
+            }
+            // Space completes the plain one here, so all there is to say is that it can't lock it.
             let (bindings, problems) =
-                on(os, "hotkey = \"ctrl+alt\"\n[polish]\nhotkey = \"ctrl+alt+shift\"\n");
-            assert!(bindings.polish.is_some() && problems.is_empty(), "{problems:?}");
+                on(os, "hotkey = \"ctrl+alt+space\"\n[polish]\nhotkey = \"ctrl+alt\"\n");
+            assert_eq!(bindings.polish, Some(key("ctrl+alt")));
+            assert!(problems.iter().all(|p| p.works && p.setting == KeySetting::Hotkey), "{problems:?}");
         }
     }
 

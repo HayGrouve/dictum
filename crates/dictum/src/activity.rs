@@ -462,9 +462,10 @@ mod tests {
             }
         }
         // Hotkeys that collide.
-        for (hotkey, polish) in
-            [("ctrl+shift+alt+f13", "ctrl+shift+alt"), ("ctrl+shift+f13", "right_ctrl+right_shift+f13")]
-        {
+        for (hotkey, polish) in [
+            ("ctrl+shift+alt+f13", "right_ctrl+shift+alt+f13"),
+            ("ctrl+shift+f13", "right_ctrl+right_shift+f13"),
+        ] {
             let text = format!(
                 "hotkey = \"{hotkey}\"\ncopy_last_hotkey = \"{hotkey}\"\nhands_free_key = \"escape\"\n\
                  [polish]\nhotkey = \"{polish}\"\n"

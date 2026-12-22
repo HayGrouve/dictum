@@ -19,7 +19,7 @@
 //! pause gets long (`LongPause`, 256 ms); if nothing more is said, that rewrite is the one the
 //! output waits for.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ use dictum_engine::{
 };
 
 use crate::flight::Flight;
-use crate::hotkey::Style;
+use crate::hotkey::{SETTLED, Style};
 use crate::polish::{Pending, Polisher};
 
 pub type SessionId = u64;
@@ -162,6 +162,8 @@ struct SpecState {
     kept: Vec<Kept>,
     /// Speculative transcripts (never empty) since the session's last early segment.
     transcripts: HashMap<(SessionId, SegmentKey), String>,
+    /// Sessions that became plain, until the worker has got their [`Job::Style`].
+    plain: HashSet<SessionId>,
 }
 
 impl SpecState {
@@ -275,6 +277,19 @@ impl SpecControl {
         self.state.lock().unwrap().transcripts.get(&(session, key)).cloned()
     }
 
+    fn set_plain(&self, session: SessionId, plain: bool) {
+        let sessions = &mut self.state.lock().unwrap().plain;
+        if plain {
+            sessions.insert(session)
+        } else {
+            sessions.remove(&session)
+        };
+    }
+
+    fn is_plain(&self, session: SessionId) -> bool {
+        self.state.lock().unwrap().plain.contains(&session)
+    }
+
     fn has_transcripts(&self, session: SessionId) -> bool {
         self.state.lock().unwrap().transcripts.keys().any(|&(s, _)| s == session)
     }
@@ -283,6 +298,9 @@ impl SpecControl {
         self.state.lock().unwrap().transcripts.retain(|&(s, _), _| s != session);
     }
 }
+
+/// [`SETTLED`] in samples: the audio is never ahead of the clock.
+const SETTLED_SAMPLES: u64 = SETTLED.as_millis() as u64 * dictum_engine::SAMPLE_RATE as u64 / 1000;
 
 /// Controller-side state of the recording in progress.
 struct Recording {
@@ -357,6 +375,8 @@ impl Dictation {
     /// Changes what happens to the current recording's text.
     pub fn set_style(&mut self, style: Style) {
         if let Some(rec) = &self.current {
+            // At once, not only when the worker gets there: it may be about to send the text off.
+            self.spec.set_plain(rec.session, style == Style::Plain);
             send(&self.jobs, Job::Style { session: rec.session, style });
         }
     }
@@ -375,6 +395,9 @@ impl Dictation {
                     let generation = self.spec.supersede();
                     send(&self.jobs, Job::Speculate { session, generation, segment });
                 }
+                // Until then it may become a plain dictation. The text is polished at the next
+                // pause, or at the release.
+                Some(Step::Polish(_)) if rec.samples < SETTLED_SAMPLES => {}
                 Some(Step::Polish(key)) => send(&self.jobs, Job::PolishAhead { session, key }),
                 Some(Step::KeepForCut(key)) => self.spec.keep_for_cut(session, key),
                 Some(Step::Segment { segment, reuses }) => {
@@ -501,7 +524,12 @@ impl<T: Transcriber> Worker<T> {
     fn handle(&mut self, job: Job) -> Option<Done> {
         match job {
             Job::Style { session, style } => {
-                self.sessions.entry(session).or_default().style = style;
+                let state = self.sessions.entry(session).or_default();
+                state.style = style;
+                if style == Style::Plain {
+                    state.polish = None; // abandons the rewrite
+                    self.spec.set_plain(session, false); // known here from now on
+                }
                 None
             }
             Job::Speculate { session, generation, segment } => {
@@ -622,7 +650,7 @@ impl<T: Transcriber> Worker<T> {
     fn polish_ahead(&mut self, session: SessionId, last: String) {
         let Some(polisher) = &self.polisher else { return };
         let Some(state) = self.sessions.get_mut(&session) else { return };
-        if state.style != Style::Polish {
+        if state.style != Style::Polish || self.spec.is_plain(session) {
             return;
         }
         let joined = text::join_segments(state.parts.iter().cloned().chain([last]));
@@ -1184,6 +1212,52 @@ mod tests {
         assert!(done.text.is_some() && done.polish.is_none());
         finish(rig);
         assert_eq!(shout.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// The polish hotkey was only the first part of the plain one.
+    #[test]
+    fn what_becomes_a_plain_dictation_is_not_sent() {
+        let mut audio = jfk()[..16_000 * 7].to_vec();
+        audio.extend(vec![0.0; 16_000]);
+        let shout = Arc::new(Shout::default());
+        let polisher = || Some(Polisher::new(shout.clone(), Duration::from_secs(5)));
+
+        // Before there was anything to send.
+        let mut rig = rig_with(false, polisher());
+        rig.dictation.start(16_000, Style::Polish);
+        feed(&mut rig.dictation, &audio[..16_000 / 2]);
+        rig.dictation.set_style(Style::Plain);
+        feed(&mut rig.dictation, &audio[16_000 / 2..]);
+        rig.dictation.stop(Instant::now()).unwrap();
+        let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(done.text.is_some() && done.polish.is_none());
+        finish(rig);
+        assert_eq!(shout.0.load(Ordering::SeqCst), 0);
+
+        // While the worker is still busy with what was said, so the rewrite is only queued.
+        struct Unused;
+        impl Transcriber for Unused {
+            fn transcribe(&mut self, _: &[f32], _: Option<&Interrupt>) -> Result<Option<String>> {
+                unreachable!()
+            }
+        }
+        let spec = SpecControl::new().unwrap();
+        let mut worker =
+            Worker::new(Unused, spec.clone(), TextOptions::default(), false).with_polisher(polisher());
+        let key = SegmentKey { start: 0, end: 16_000 };
+        spec.end(Some((1, key, "some text".into())));
+        worker.handle(Job::Style { session: 1, style: Style::Polish });
+        spec.set_plain(1, true);
+        worker.handle(Job::PolishAhead { session: 1, key });
+        assert!(worker.sessions[&1].polish.is_none());
+        assert_eq!(shout.0.load(Ordering::SeqCst), 0);
+
+        // After a pause: the rewrite is dropped, and the text stays as it was said.
+        spec.set_plain(1, false);
+        worker.handle(Job::PolishAhead { session: 1, key });
+        assert!(worker.sessions[&1].polish.is_some());
+        worker.handle(Job::Style { session: 1, style: Style::Plain });
+        assert!(worker.sessions[&1].polish.is_none());
     }
 
     #[test]

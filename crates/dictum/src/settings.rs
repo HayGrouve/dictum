@@ -655,7 +655,7 @@ mod tests {
         assert!(hold.contains("banana") && hold.ends_with(&format!("Using {default} instead.")), "{hold}");
         assert!(polish.starts_with("Hold F14"));
         // Both on the same keys.
-        let [_, polish, ..] = old("ctrl+alt+space", "").controls("Ctrl+Alt+Space", "ctrl+alt").unwrap();
+        let [_, polish, ..] = old("ctrl+alt", "").controls("Ctrl+Alt", "ctrl+left_alt").unwrap();
         assert!(
             polish.contains("can't be the hotkey for polished prompts. Polished prompts are off."),
             "{polish}"
@@ -681,12 +681,12 @@ mod tests {
 
     #[test]
     fn hotkeys_that_could_be_mixed_up_cannot_be_picked() {
-        let form = old("ctrl+alt+space", "");
+        let form = old("ctrl+alt", "");
         let mut window = Window::open(&form);
-        window.set(Field::PolishHotkey, Value::Text("ctrl+alt".into()));
+        window.set(Field::PolishHotkey, Value::Text("right_ctrl+alt".into()));
         let problem = form.read(|f| window.get(f)).unwrap_err();
         assert_eq!(problem.field, Some(Field::PolishHotkey));
-        assert!(problem.message.contains("it is part of"), "{}", problem.message);
+        assert!(problem.message.contains("it can be the same keys as"), "{}", problem.message);
 
         // `win+ctrl` is the preset, and the one in the file keeps its spelling.
         assert_eq!(hotkey_spec("F13+Ctrl", "ctrl+f13").unwrap(), "ctrl+f13");
@@ -694,6 +694,44 @@ mod tests {
         let mut window = Window::open(&form);
         window.set(Field::PolishHotkey, Value::Text("win+ctrl".into()));
         assert!(form.read(|f| window.get(f)).is_err());
+    }
+
+    /// A setup in use since 0.9: Shift turns the polish hotkey into the plain one.
+    #[test]
+    fn a_polish_hotkey_within_the_plain_one_is_fine() {
+        const TEXT: &str = "hotkey = \"ctrl+shift+win\"\n\n[polish]\nhotkey = \"ctrl+win\"\n";
+        let dir = std::env::temp_dir().join(format!("dictum-settings-within-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, TEXT).unwrap();
+        let config = Config::load_or_create(&path).unwrap();
+        for os in [Os::Windows, Os::MacOs] {
+            let (bindings, problems) = config.bindings_on(os);
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(bindings.polish, Some(Hotkey::parse("ctrl+win").unwrap()));
+        }
+        let mut form = Form::new(config, false);
+        let mut window = Window::open(&form);
+        let shown = |field| window.get(field).text().to_string();
+        let [hold, polish, ..] = form.controls(&shown(Field::Hotkey), &shown(Field::PolishHotkey)).unwrap();
+        assert_eq!(
+            hold,
+            format!("Hold {} and speak; release to insert the text.", hotkey_label("ctrl+shift+win"))
+        );
+        assert!(polish.starts_with(&format!("Hold {} instead", hotkey_label("ctrl+win"))), "{polish}");
+        window.set(Field::Sounds, Value::Check(false));
+        let changes = form.read(|f| window.get(f)).unwrap();
+        assert_eq!(form.save(&path, &changes, |_| unreachable!()), Ok(true));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("hotkey = \"ctrl+shift+win\"") && saved.contains("hotkey = \"ctrl+win\""));
+        assert!(saved.contains("sounds = false"), "{saved}");
+        // And it can be picked afresh.
+        let form = old("ctrl+shift+win", "");
+        let mut window = Window::open(&form);
+        window.set(Field::PolishHotkey, Value::Text(hotkey_label("ctrl+win")));
+        let picked = form.read(|f| window.get(f)).unwrap().config.bindings();
+        assert_eq!((picked.0.polish, picked.1.len()), (Some(Hotkey::parse("ctrl+win").unwrap()), 0));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

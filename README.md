@@ -135,11 +135,15 @@ or takes longer than `timeout_ms`, the plain text is inserted with an error soun
 polished text arrives, it is not typed there: a message says so, and *Copy last dictation* has the
 text. (Another tab or field in the same window isn't noticed.)
 
-A longer hotkey that contains the normal one (`fn+shift` with `fn`) works if you press the extra key
-within 300 ms. The other way round, or with two hotkeys that can be the same keys (`ctrl` and
-`right_ctrl`), polishing stays off, so that a normal dictation is never sent by mistake. For the same
-reason, if you hold the polish hotkey and then complete the normal one (`right_ctrl`, then Win for
-`ctrl+win`), it becomes a normal dictation and nothing more is sent.
+One of the two hotkeys can contain the other:
+
+- `fn+shift` to polish, with `fn` as the normal one, works if you press the extra key within 300 ms.
+- `ctrl+win` to polish, with `ctrl+shift+win` as the normal one, works in any order: once Shift
+  joins, it is a normal dictation, and what you say is not sent. If you add Shift only after you have
+  spoken and paused, the text up to that pause may already have been sent; its rewrite is dropped.
+
+Two hotkeys that can be the very same keys (`ctrl` and `right_ctrl`) don't work together: polishing
+stays off, so that a normal dictation is never sent by mistake.
 
 If polishing fails, the log (*Open log*) says why. Common causes: the key's ID (`apikey_…`)
 pasted instead of the key, a key that isn't scoped to a workspace (create it inside one), or no
