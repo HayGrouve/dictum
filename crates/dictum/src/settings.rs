@@ -7,26 +7,26 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{self, Config, InsertMethod};
+use crate::config::{self, Config, InsertMethod, KeySetting};
 use crate::hotkey::{self, Hotkey};
 
 pub const TITLE: &str = "Dictum settings";
 
 /// Offered in the hotkey drop-down; any other spec can still be typed in.
 pub const HOTKEY_PRESETS: [&str; 5] = if cfg!(target_os = "macos") {
-    ["fn", "right_cmd", "right_option", "ctrl+cmd", "ctrl+option+space"]
+    ["fn", "right_cmd", "right_option", "ctrl+cmd", "ctrl+option"]
 } else {
-    ["ctrl+win", "right_ctrl", "right_alt", "ctrl+shift+space", "f13"]
+    ["ctrl+win", "right_ctrl", "right_alt", "ctrl+alt", "f13"]
 };
 
-const HOTKEY_HINT: &str = "Pick one from the list, or type keys joined by “+”, like ctrl+shift+space.";
+const HOTKEY_HINT: &str = "Pick one from the list, or type keys joined by “+”, like ctrl+alt+f9.";
 
 /// Offered for the polish hotkey, after [`POLISH_OFF`]. A preset that contains the dictation
 /// hotkey (`fn+shift` with `fn`) works when the extra key follows within 300 ms.
 pub const POLISH_PRESETS: [&str; 5] = if cfg!(target_os = "macos") {
-    ["right_option", "right_cmd", "fn+shift", "ctrl+option", "ctrl+shift+space"]
+    ["right_option", "right_cmd", "fn+shift", "ctrl+option", "f13"]
 } else {
-    ["right_alt", "right_ctrl", "ctrl+win+shift", "ctrl+alt+space", "f14"]
+    ["right_alt", "right_ctrl", "ctrl+win+shift", "ctrl+alt", "f14"]
 };
 
 /// The first entry of the polish hotkey list: no polish hotkey.
@@ -141,9 +141,9 @@ impl Field {
             Field::Autostart => check(AUTOSTART),
             Field::InsertMethod => Control::Choice { label: "&Insert text by:", editable: false },
             Field::RestoreClipboard => check("Put the clipboard back after pasting"),
-            Field::RemoveFillers => check("Remove filler words (um, uh)"),
+            Field::RemoveFillers => check("Remove filler words (um, uh, ъм)"),
             Field::RemoveStutters => check("Remove stutters (“I I I want” → “I want”)"),
-            Field::VoiceCommands => check("Voice commands: “new line”, “new paragraph”"),
+            Field::VoiceCommands => check("Voice commands: “new line”, “нов ред”, …"),
             Field::TrailingSpace => check("Add a space after each dictation"),
             Field::PolishHotkey => Control::Choice { label: "Ho&tkey:", editable: true },
             Field::ApiKey => Control::Text { label: "API &key:", placeholder: API_KEY_PLACEHOLDER },
@@ -316,6 +316,7 @@ impl Form {
             Field::Hotkey => {
                 c.hotkey = hotkey_spec(value.text(), &self.original.hotkey)
                     .map_err(|e| Problem::new(field, format!("{e:#}\n\n{HOTKEY_HINT}")))?;
+                usable(c, KeySetting::Hotkey, field)?;
             }
             Field::Microphone => {
                 c.microphone =
@@ -337,7 +338,7 @@ impl Form {
                 c.polish.hotkey = polish_hotkey_spec(value.text(), &self.original.polish.hotkey)
                     .map_err(|e| Problem::new(field, format!("{e:#}\n\n{HOTKEY_HINT}")))?;
                 // The dictation hotkey was read before this one.
-                c.bindings().map_err(|e| Problem::new(field, format!("{e:#}")))?;
+                usable(c, KeySetting::PolishHotkey, field)?;
             }
             Field::ApiKey => {
                 c.polish.api_key = api_key(value.text(), &self.original.polish.api_key)
@@ -378,6 +379,14 @@ impl Form {
     }
 }
 
+/// Refuses a hotkey that can't work, or only badly, on this system or with the other keys.
+fn usable(config: &Config, setting: KeySetting, field: Field) -> Result<(), Problem> {
+    match config.key_problem(setting) {
+        Some(problem) => Err(Problem::new(field, format!("{}\n\n{HOTKEY_HINT}", problem.message))),
+        None => Ok(()),
+    }
+}
+
 /// How a hotkey spec is shown: `right_ctrl` → `Right Ctrl`. Invalid specs are shown as written.
 pub fn hotkey_label(spec: &str) -> String {
     Hotkey::parse(spec).map_or_else(|_| spec.to_string(), |h| h.to_string())
@@ -411,7 +420,7 @@ pub fn controls_help(
             "While holding, tap {} to keep recording hands-free; press the hotkey again to finish.",
             key(hands_free_key)
         ),
-        format!("Press {} while recording to discard it.", key(cancel_key)),
+        format!("Press {} while recording, or until the text is in, to discard it.", key(cancel_key)),
     ]
 }
 
@@ -442,11 +451,17 @@ fn spec_from(text: &str, current: &str, presets: &[&str]) -> Result<String> {
     Ok(text.split('+').map(|p| p.trim().to_ascii_lowercase().replace(' ', "_")).collect::<Vec<_>>().join("+"))
 }
 
-/// How the API key is shown: its first half, then a star for each hidden character. Enough to
-/// tell that a key is there (and which), not enough to read it over a shoulder.
+/// How the API key is shown: stars and its last 4 characters, which is how the Console lists
+/// keys too. Enough to tell that a key is there, and which.
 pub fn masked_key(key: &str) -> String {
-    let shown = key.chars().count() / 2;
-    key.chars().enumerate().map(|(i, c)| if i < shown { c } else { '*' }).collect()
+    const SHOWN: usize = 4;
+    let length = key.chars().count();
+    if length == 0 {
+        return String::new();
+    }
+    // Of something too short to be a key, nothing: 4 characters would be most of it.
+    let shown = if length >= 3 * SHOWN { SHOWN } else { 0 };
+    "*".repeat(8) + &key.chars().skip(length - shown).collect::<String>()
 }
 
 /// Reads the API key field back. The masked key as shown means "keep the current one"; anything
@@ -564,10 +579,21 @@ mod tests {
         assert_eq!(hold, "Hold Right Ctrl and speak; release to insert the text.");
         assert!(polish.contains("Pick a hotkey"));
         assert!(hands_free.contains("tap Space") && hands_free.contains("press the hotkey again"));
-        assert_eq!(cancel, "Press Esc while recording to discard it.");
-        let [_, polish, hands_free, _] = controls_help("ctrl+shift+space", Some("right_alt"), "f9", "esc");
+        assert_eq!(cancel, "Press Esc while recording, or until the text is in, to discard it.");
+        let [_, polish, hands_free, _] = controls_help("ctrl+alt", Some("right_alt"), "f9", "esc");
         assert!(polish.starts_with("Hold Right ") && polish.contains("polished prompt"));
         assert!(hands_free.contains("tap F9"));
+    }
+
+    #[test]
+    fn every_preset_can_be_saved() {
+        for hotkey in HOTKEY_PRESETS {
+            for polish in POLISH_PRESETS.into_iter().filter(|p| *p != hotkey) {
+                let mut config = Config { hotkey: hotkey.into(), ..Config::default() };
+                config.polish.hotkey = polish.into();
+                assert_eq!(config.bindings().1, [], "{hotkey} with {polish}");
+            }
+        }
     }
 
     #[test]
@@ -700,13 +726,13 @@ mod tests {
     fn edits_reach_the_settings() {
         let form = Form::new(sample(), false);
         let mut window = Window::open(&form);
-        window.set(Field::Hotkey, Value::Text("Ctrl+Shift+Space".into()));
+        window.set(Field::Hotkey, Value::Text("Ctrl+Shift+F9".into()));
         window.set(Field::Sounds, Value::Check(false));
         window.set(Field::InsertMethod, Value::Choice(Some(1)));
         window.set(Field::Autostart, Value::Check(true));
         window.set(Field::Vocabulary, Value::Text("pnpm\nVercel\n\npnpm".into()));
         let changes = form.read(|f| window.get(f)).unwrap();
-        assert_eq!(changes.config.hotkey, "ctrl+shift+space");
+        assert_eq!(changes.config.hotkey, "ctrl+shift+f9");
         assert!(!changes.config.sounds);
         assert_eq!(changes.config.insert_method, InsertMethod::Type);
         assert!(changes.autostart);
@@ -721,6 +747,14 @@ mod tests {
         let problem = form.read(|f| window.get(f)).unwrap_err();
         assert_eq!(problem.field, Some(Field::Hotkey));
         assert!(problem.message.contains("ctrl+banana") && problem.message.contains(HOTKEY_HINT));
+
+        // Valid, but it would fire while typing, or use the hands-free key.
+        for (spec, why) in [("d", "while you type"), ("Ctrl+Shift+Space", "hands-free")] {
+            window.set(Field::Hotkey, Value::Text(spec.into()));
+            let problem = form.read(|f| window.get(f)).unwrap_err();
+            assert_eq!(problem.field, Some(Field::Hotkey));
+            assert!(problem.message.contains(why), "{}", problem.message);
+        }
 
         window.set(Field::Hotkey, Value::Text("Right Ctrl".into()));
         window.set(Field::Replacements, Value::Text("no equals sign".into()));
@@ -787,9 +821,9 @@ mod tests {
     }
 
     #[test]
-    fn api_key_shows_half_and_round_trips() {
-        assert_eq!(masked_key("sk-ant-abcdefgh"), "sk-ant-********");
-        assert_eq!(masked_key("abc"), "a**");
+    fn api_key_shows_its_end_and_round_trips() {
+        assert_eq!(masked_key("sk-ant-abcdefgh"), "********efgh");
+        assert_eq!(masked_key("abc"), "********");
         assert_eq!(masked_key(""), "");
 
         let current = "sk-ant-api03-secret";
@@ -809,7 +843,7 @@ mod tests {
         let original = Config::parse("[polish]\napi_key = \"sk-ant-api03-secret\"\n").unwrap();
         let form = Form::new(original, false);
         let mut window = Window::open(&form);
-        assert_eq!(window.get(Field::ApiKey), Value::Text("sk-ant-ap**********".into()));
+        assert_eq!(window.get(Field::ApiKey), Value::Text("********cret".into()));
         assert_eq!(form.read(|f| window.get(f)).unwrap().config.polish.api_key, "sk-ant-api03-secret");
 
         window.set(Field::ApiKey, Value::Text("sk-ant-api03-other".into()));

@@ -9,6 +9,7 @@
 
 mod activity;
 mod config;
+mod flight;
 mod hotkey;
 mod icons;
 mod indicator;

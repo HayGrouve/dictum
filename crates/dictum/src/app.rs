@@ -15,7 +15,7 @@ use dictum_engine::{Parakeet, Vad};
 
 use crate::activity::{self, Activity};
 use crate::audio::Mic;
-use crate::config::{Bindings, Config, InsertMethod};
+use crate::config::{Config, InsertMethod};
 use crate::hotkey::{Action, Hotkey, Style};
 use crate::paths::Paths;
 use crate::pipeline::{Dictation, Done, Preview, SessionId, SpecControl, Stopped, Worker};
@@ -63,7 +63,12 @@ pub fn run() -> Result<()> {
             (Config::default(), Some(format!("settings error, using defaults ({e})")))
         }
     };
-    let bindings: Bindings = config.bindings().or_else(|_| Config::default().bindings())?;
+    let (bindings, key_problems) = config.bindings();
+    for problem in &key_problems {
+        log::warn!("{problem}");
+    }
+    let config_error =
+        config_error.or_else(|| key_problems.first().map(|problem| format!("settings: {problem}")));
     log::info!(
         "hotkey: {} (hands-free: {:?}, cancel: {:?})",
         bindings.hotkey,
@@ -455,6 +460,8 @@ impl Controller {
                     log::debug!("hotkey was part of another shortcut");
                 }
             }
+            // Handled once the app keeps the last dictation.
+            Action::CancelPending | Action::CopyLast => {}
         }
     }
 

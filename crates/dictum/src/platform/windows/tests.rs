@@ -574,7 +574,7 @@ fn settings_window_saves_changes_into_the_file() {
     assert_eq!(unsafe { IsWindowEnabled(restore) }, 0);
 
     step("edit and save");
-    set_text(dialog, ID_HOTKEY, "Ctrl+Shift+Space");
+    set_text(dialog, ID_HOTKEY, "Ctrl+Shift+F9");
     check(dialog, ID_SOUNDS, false);
     check(dialog, ID_COMMANDS, true);
     check(dialog, ID_STUTTERS, false);
@@ -584,7 +584,7 @@ fn settings_window_saves_changes_into_the_file() {
     assert!(window::window().is_none(), "window closed");
 
     let text = config.text();
-    assert!(text.starts_with("# Mine\nhotkey = \"ctrl+shift+space\"\nthreads = 2\n"), "{text}");
+    assert!(text.starts_with("# Mine\nhotkey = \"ctrl+shift+f9\"\nthreads = 2\n"), "{text}");
     let saved = Config::parse(&text).unwrap();
     assert!(!saved.sounds && saved.voice_commands && saved.remove_fillers && !saved.remove_stutters);
     assert_eq!(saved.insert_method, InsertMethod::Type);

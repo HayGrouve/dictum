@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{input, keys};
 use crate::app::Command;
-use crate::hotkey::{Action, Hotkey, Machine};
+use crate::hotkey::Machine;
 
 struct HookState {
     machine: Machine,
@@ -84,12 +84,7 @@ fn handle(key: crate::hotkey::Key, pressed: bool) -> bool {
         if let Some(action) = outcome.action {
             let _ = state.commands.send(Command::Hotkey(action));
         }
-        let mask = match outcome.action {
-            Some(Action::Start(style)) => {
-                state.machine.hotkey_for(style).is_some_and(Hotkey::needs_menu_mask)
-            }
-            _ => false,
-        };
+        let mask = outcome.action.is_some_and(|action| state.machine.needs_menu_mask(action));
         Some((outcome.swallow, mask))
     });
     let Some((swallow, mask)) = result else { return false };

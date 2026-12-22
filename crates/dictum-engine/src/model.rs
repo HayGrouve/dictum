@@ -352,13 +352,13 @@ mod tests {
         for spec in [&PARAKEET_TDT_V3_INT8, &PARAKEET_TDT_V2_INT8] {
             for file in spec.files {
                 let url = format!("{}/{}", spec.base_url, file.name);
-                let result = (0..3).fold(Err("not tried".into()), |result: Result<(), String>, attempt| {
-                    if result.is_ok() {
-                        return result;
+                let mut result = head(&url, file);
+                for attempt in 1..3 {
+                    if result.is_err() {
+                        std::thread::sleep(Duration::from_secs(5 * attempt));
+                        result = head(&url, file);
                     }
-                    std::thread::sleep(Duration::from_secs(5 * attempt));
-                    head(&url, file)
-                });
+                }
                 match result {
                     Ok(()) => println!("ok: {url} ({} bytes)", file.size),
                     Err(e) => problems.push(format!("{url}: {e}")),

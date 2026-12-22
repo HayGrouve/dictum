@@ -1,12 +1,16 @@
 //! Platform-independent hotkey logic: parsing hotkey specs and turning raw key events into
 //! dictation actions (hold-to-talk, hands-free lock, cancel). A second, optional hotkey starts
-//! dictations whose text is polished by an LLM before it is inserted.
+//! dictations whose text is polished by an LLM before it is inserted; a third, also optional,
+//! copies the last dictation.
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+
+use crate::flight::Flight;
 
 /// A physical key, as reported by the platform keyboard hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +36,69 @@ pub enum Key {
     Other(u32),
 }
 
+impl Key {
+    fn is_modifier(self) -> bool {
+        matches!(
+            self,
+            Key::LCtrl
+                | Key::RCtrl
+                | Key::LShift
+                | Key::RShift
+                | Key::LAlt
+                | Key::RAlt
+                | Key::LMeta
+                | Key::RMeta
+                | Key::Fn
+        )
+    }
+
+    /// Keys that type or edit something on their own.
+    fn types(self) -> bool {
+        matches!(
+            self,
+            Key::Char(_) | Key::Space | Key::Enter | Key::Tab | Key::Backspace | Key::Escape | Key::Other(_)
+        )
+    }
+
+    /// Why `os` never tells apps that this key is being held, if it doesn't.
+    fn unseen(self, os: Os) -> Option<String> {
+        match (self, os) {
+            (Key::Fn, Os::Windows) => {
+                Some("the keyboard handles Fn itself, so Windows never sees it".to_string())
+            }
+            (Key::CapsLock, Os::MacOs) => {
+                Some("macOS only reports Caps Lock when it switches, not while it is held".to_string())
+            }
+            (Key::F(n), Os::MacOs) if n > 20 => Some(format!("macOS has no F{n} key")),
+            (Key::Char(c), _) if !c.is_ascii_lowercase() && !c.is_ascii_digit() => {
+                Some("of the keys that type, only A–Z and 0–9 can be used".to_string())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The system whose keyboard a hotkey has to work with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // each build uses its own
+pub enum Os {
+    Windows,
+    MacOs,
+}
+
+impl Os {
+    pub const HERE: Os = if cfg!(target_os = "macos") { Os::MacOs } else { Os::Windows };
+}
+
+/// Why a hotkey shouldn't be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// Follows "… can't be the hotkey: ".
+    pub reason: String,
+    /// It does work, just badly: a config file that already has it keeps it, with a warning.
+    pub fires: bool,
+}
+
 /// One element of a hotkey combo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyMatch {
@@ -53,6 +120,22 @@ impl KeyMatch {
             KeyMatch::Exact(k) => k == key,
         }
     }
+
+    fn exact(self) -> Option<Key> {
+        match self {
+            KeyMatch::Exact(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn is_modifier(self) -> bool {
+        self.exact().is_none_or(Key::is_modifier)
+    }
+
+    /// Shift only changes what a key types; the other modifiers make it a shortcut.
+    fn is_shift(self) -> bool {
+        matches!(self, KeyMatch::Shift | KeyMatch::Exact(Key::LShift | Key::RShift))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,12 +144,12 @@ pub struct Hotkey {
 }
 
 impl Hotkey {
-    /// Parses specs like `ctrl+win`, `right_ctrl`, `ctrl+shift+space`, `f13`, `fn`.
+    /// Parses specs like `ctrl+win`, `right_ctrl`, `ctrl+alt+d`, `f13`, `fn`.
     pub fn parse(spec: &str) -> Result<Self> {
         let mut combo = Vec::new();
         for part in spec.split('+').map(|p| p.trim().to_ascii_lowercase()) {
             if part.is_empty() {
-                bail!("empty key in hotkey `{spec}`");
+                bail!("there is a “+” without a key next to it");
             }
             let m = match part.as_str() {
                 "ctrl" | "control" => KeyMatch::Ctrl,
@@ -76,7 +159,7 @@ impl Hotkey {
                 other => KeyMatch::Exact(parse_key(other)?),
             };
             if combo.contains(&m) {
-                bail!("`{part}` appears twice in hotkey `{spec}`");
+                bail!("{} is in it twice", quoted(&part));
             }
             combo.push(m);
         }
@@ -92,6 +175,56 @@ impl Hotkey {
 
     fn satisfied_by(&self, down: &HashSet<Key>) -> bool {
         self.combo.iter().all(|m| down.iter().any(|&k| m.matches(k)))
+    }
+
+    /// Whether a hands-free lock or a cancel can't work, the hotkey would go off while typing, or
+    /// `os` never lets us see it.
+    pub fn refusal(&self, os: Os, hands_free: Key, cancel: Key) -> Option<Refusal> {
+        if let Some(refusal) = self.never_fires(os) {
+            return Some(refusal);
+        }
+        let shortcut = self.combo.iter().any(|m| m.is_modifier() && !m.is_shift());
+        if !shortcut && self.combo.iter().filter_map(|m| m.exact()).any(Key::types) {
+            let reason = "it would go off while you type; add Ctrl or Alt, or use a key that types nothing";
+            return Some(Refusal { reason: reason.into(), fires: true });
+        }
+        for (key, does) in [(hands_free, "keeps recording hands-free"), (cancel, "cancels")] {
+            if self.contains(key) {
+                let reason = format!("{} is the key that {does} while you hold the hotkey", key_name(key));
+                return Some(Refusal { reason, fires: true });
+            }
+        }
+        None
+    }
+
+    /// Like [`Self::refusal`], for the hotkey that copies the last dictation. That one is pressed
+    /// like any shortcut, so it needs a key besides modifiers, which is then hidden from the app.
+    pub fn copy_refusal(&self, os: Os, hands_free: Key, cancel: Key) -> Option<Refusal> {
+        let refuse = |reason: &str| Some(Refusal { reason: reason.into(), fires: false });
+        if let Some(refusal) = self.never_fires(os) {
+            return Some(refusal);
+        }
+        let keys: Vec<Key> =
+            self.combo.iter().filter(|m| !m.is_modifier()).filter_map(|m| m.exact()).collect();
+        let shortcut = self.combo.iter().any(|m| m.is_modifier() && !m.is_shift());
+        match keys[..] {
+            [key] if key == hands_free || key == cancel => refuse("the hands-free and cancel keys are taken"),
+            [Key::F(_)] => None,
+            [_] if shortcut => None,
+            [_] => refuse("it would go off while you type; add Ctrl or Alt"),
+            _ => refuse("it needs exactly one key besides Ctrl, Shift, Alt and the like"),
+        }
+    }
+
+    fn never_fires(&self, os: Os) -> Option<Refusal> {
+        if let Some(reason) = self.combo.iter().filter_map(|m| m.exact()).find_map(|k| k.unseen(os)) {
+            return Some(Refusal { reason, fires: false });
+        }
+        let locks = self.combo.len() == 2
+            && self.combo.contains(&KeyMatch::Exact(Key::Char('l')))
+            && self.combo.iter().any(|m| m.matches(Key::LMeta) || m.matches(Key::RMeta));
+        (os == Os::Windows && locks)
+            .then(|| Refusal { reason: "Windows locks the screen with it".into(), fires: false })
     }
 
     /// Whether releasing this combo would open the Start menu / a menu bar (Win, Alt).
@@ -150,8 +283,15 @@ pub fn parse_key(name: &str) -> Result<Key> {
             Key::F(n[1..].parse().unwrap())
         }
         n if n.chars().count() == 1 => Key::Char(n.chars().next().unwrap()),
-        other => bail!("unknown key `{other}`"),
+        other => bail!("there is no key called {}", quoted(other)),
     })
+}
+
+/// What the user wrote, unless it is too long to be a key name: that could be anything pasted by
+/// mistake, such as an API key, and these messages are logged.
+pub fn quoted(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= 24 && !text.contains("sk-") { format!("“{text}”") } else { "that".into() }
 }
 
 pub fn key_name(key: Key) -> String {
@@ -199,6 +339,10 @@ pub enum Action {
     Cancel,
     /// The hotkey turned out to be part of another shortcut: discard silently.
     Abort,
+    /// Cancel key pressed while text was still on its way; it won't be inserted any more.
+    CancelPending,
+    /// Put the last dictation on the clipboard.
+    CopyLast,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -232,6 +376,10 @@ pub struct Machine {
     active: usize,
     hands_free: Key,
     cancel: Key,
+    /// Copies the last dictation.
+    copy: Option<Hotkey>,
+    /// The dictations the cancel key can still stop once the hotkey is released.
+    flight: Arc<Flight>,
     down: HashSet<Key>,
     swallowed: HashSet<Key>,
     state: State,
@@ -244,6 +392,8 @@ impl Machine {
             active: 0,
             hands_free,
             cancel,
+            copy: None,
+            flight: Arc::default(),
             down: HashSet::new(),
             swallowed: HashSet::new(),
             state: State::Idle,
@@ -259,7 +409,30 @@ impl Machine {
         self
     }
 
-    pub fn hotkey_for(&self, style: Style) -> Option<&Hotkey> {
+    /// Adds the hotkey that copies the last dictation.
+    pub fn with_copy(mut self, hotkey: Option<Hotkey>) -> Self {
+        self.copy = hotkey;
+        self
+    }
+
+    /// Lets the cancel key stop dictations whose text is still on its way.
+    pub fn with_flight(mut self, flight: Arc<Flight>) -> Self {
+        self.flight = flight;
+        self
+    }
+
+    /// Whether the keys behind `action` would open the Start menu / a menu bar when released.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn needs_menu_mask(&self, action: Action) -> bool {
+        match action {
+            Action::Start(style) => self.hotkey_for(style),
+            Action::CopyLast => self.copy.as_ref(),
+            _ => None,
+        }
+        .is_some_and(Hotkey::needs_menu_mask)
+    }
+
+    fn hotkey_for(&self, style: Style) -> Option<&Hotkey> {
         self.hotkeys.iter().find(|(s, _)| *s == style).map(|(_, h)| h)
     }
 
@@ -320,8 +493,28 @@ impl Machine {
         }
 
         let active = self.current().satisfied_by(&self.down);
+        if !key.is_modifier()
+            && let Some(copy) = &self.copy
+            && copy.satisfied_by(&self.down)
+            && self.down.iter().all(|&k| copy.contains(k))
+        {
+            // `ctrl+win+c` starts as the hotkey `ctrl+win`: then that wasn't a dictation.
+            match self.state {
+                State::Holding { since } if now.duration_since(since) < SHORTCUT_WINDOW => {
+                    self.state = State::WaitRelease;
+                    return self.swallow(key, Action::CopyLast);
+                }
+                State::Holding { .. } => {}
+                _ => return self.swallow(key, Action::CopyLast),
+            }
+        }
         match self.state {
             State::Idle => {
+                // On its own only: Ctrl+Esc and the like belong to the system. The key is hidden
+                // exactly when it did cancel something, so it never gets lost.
+                if key == self.cancel && self.down.len() == 1 && self.flight.cancel() {
+                    return self.swallow(key, Action::CancelPending);
+                }
                 if let Some(index) = self.started_by(key) {
                     self.active = index;
                     self.state = State::Holding { since: now };
@@ -464,6 +657,164 @@ mod tests {
             let hotkey = Hotkey::parse(spec).unwrap();
             assert_eq!(Hotkey::parse(&hotkey.to_string()).unwrap(), hotkey, "{spec}");
         }
+    }
+
+    #[test]
+    fn errors_never_repeat_something_long_or_secret() {
+        for spec in ["sk-ant-api03-abcdefghijklmnop", "ctrl+sk-ant-1", "ctrl+a-very-long-thing-pasted-here"] {
+            let error = Hotkey::parse(spec).unwrap_err().to_string();
+            assert!(!error.contains("sk-") && !error.contains("pasted"), "{error}");
+        }
+        assert!(Hotkey::parse("ctrl+banana").unwrap_err().to_string().contains("“banana”"));
+    }
+
+    fn refusal(spec: &str, os: Os) -> Option<Refusal> {
+        Hotkey::parse(spec).unwrap().refusal(os, Key::Space, Key::Escape)
+    }
+
+    #[test]
+    fn usable_hotkeys_are_accepted() {
+        for spec in ["ctrl+win", "right_ctrl", "right_alt", "ctrl+alt", "f13", "f5", "ctrl+alt+d", "shift+f9"]
+        {
+            assert_eq!(refusal(spec, Os::Windows), None, "{spec}");
+            assert_eq!(refusal(spec, Os::MacOs), None, "{spec}");
+        }
+        assert_eq!(refusal("fn", Os::MacOs), None);
+        assert_eq!(refusal("caps_lock", Os::Windows), None);
+        assert_eq!(refusal("f24", Os::Windows), None);
+        assert_eq!(refusal("fn+shift", Os::MacOs), None);
+    }
+
+    #[test]
+    fn hotkeys_that_cannot_fire_are_refused() {
+        for (spec, os, why) in [
+            ("fn", Os::Windows, "never sees it"),
+            ("fn+shift", Os::Windows, "never sees it"),
+            ("f21", Os::MacOs, "no F21"),
+            ("caps_lock", Os::MacOs, "Caps Lock"),
+            ("ctrl+ф", Os::Windows, "A–Z"),
+            ("ctrl+;", Os::MacOs, "A–Z"),
+            ("win+l", Os::Windows, "locks"),
+            ("right_win+l", Os::Windows, "locks"),
+        ] {
+            let refusal = refusal(spec, os).unwrap_or_else(|| panic!("{spec} accepted"));
+            assert!(!refusal.fires && refusal.reason.contains(why), "{spec}: {refusal:?}");
+        }
+        assert_eq!(refusal("cmd+l", Os::MacOs), None);
+    }
+
+    #[test]
+    fn hotkeys_that_get_in_the_way_are_refused_but_fire() {
+        for (spec, why) in [
+            ("d", "while you type"),
+            ("shift+d", "while you type"),
+            ("space", "while you type"),
+            ("enter", "while you type"),
+            ("a+b", "while you type"),
+            ("ctrl+shift+space", "hands-free"),
+            ("ctrl+escape", "cancels"),
+        ] {
+            let refusal = refusal(spec, Os::Windows).unwrap_or_else(|| panic!("{spec} accepted"));
+            assert!(refusal.fires && refusal.reason.contains(why), "{spec}: {refusal:?}");
+        }
+    }
+
+    #[test]
+    fn the_copy_hotkey_is_an_ordinary_shortcut() {
+        let refused = |spec: &str| {
+            Hotkey::parse(spec).unwrap().copy_refusal(Os::Windows, Key::Space, Key::Escape).is_some()
+        };
+        for spec in ["ctrl+alt+c", "ctrl+win+c", "f14", "shift+f8", "right_alt+1"] {
+            assert!(!refused(spec), "{spec}");
+        }
+        for spec in
+            ["c", "shift+c", "ctrl+alt", "ctrl+space", "ctrl+escape", "ctrl+a+b", "fn+c", "right_ctrl"]
+        {
+            assert!(refused(spec), "{spec}");
+        }
+    }
+
+    #[test]
+    fn copy_hotkey_fires_and_hides_only_its_key() {
+        let mut h = Harness::new("ctrl+win");
+        h.m = h.m.with_copy(Some(Hotkey::parse("ctrl+alt+c").unwrap()));
+        assert_eq!(h.down(Key::LCtrl), Outcome::default());
+        assert_eq!(h.down(Key::LAlt), Outcome::default());
+        let copied = Outcome { action: Some(Action::CopyLast), swallow: true };
+        assert_eq!(h.down(Key::Char('c')), copied);
+        assert_eq!(h.down(Key::Char('c')), Outcome { action: None, swallow: true }, "auto-repeat");
+        assert!(h.up(Key::Char('c')).swallow);
+        assert!(!h.up(Key::LAlt).swallow && !h.up(Key::LCtrl).swallow, "modifiers are never hidden");
+        assert_eq!(h.down(Key::Char('c')), Outcome::default());
+        h.up(Key::Char('c'));
+        // With another modifier it is another shortcut.
+        for key in [Key::LCtrl, Key::LAlt, Key::LShift] {
+            h.down(key);
+        }
+        assert_eq!(h.down(Key::Char('c')), Outcome::default());
+        assert!(h.m.needs_menu_mask(Action::CopyLast), "Alt would open the menu bar");
+    }
+
+    #[test]
+    fn copy_hotkey_may_contain_the_dictation_hotkey() {
+        let mut h = Harness::new("ctrl+win");
+        h.m = h.m.with_copy(Some(Hotkey::parse("ctrl+win+c").unwrap()));
+        h.down(Key::LCtrl);
+        assert_eq!(h.act(Key::LMeta, true), Some(Action::Start(Style::Plain)));
+        h.wait(120);
+        assert_eq!(h.act(Key::Char('c'), true), Some(Action::CopyLast));
+        assert_eq!(h.act(Key::Char('c'), false), None);
+        assert_eq!(h.act(Key::LMeta, false), None, "that was no dictation");
+        assert_eq!(h.act(Key::LCtrl, false), None);
+
+        // In the middle of a dictation it is a stray key.
+        h.down(Key::LCtrl);
+        h.down(Key::LMeta);
+        h.wait(1_000);
+        assert_eq!(h.down(Key::Char('c')), Outcome::default());
+        h.up(Key::Char('c'));
+        assert_eq!(h.act(Key::LMeta, false), Some(Action::Stop));
+        h.up(Key::LCtrl);
+
+        // Hands-free, it copies and the recording goes on.
+        h.down(Key::LCtrl);
+        h.down(Key::LMeta);
+        h.down(Key::Space);
+        for key in [Key::Space, Key::LMeta, Key::LCtrl] {
+            h.up(key);
+        }
+        h.m.hotkeys[0].1 = Hotkey::parse("f13").unwrap(); // so ctrl+win isn't "finish"
+        h.down(Key::LCtrl);
+        h.down(Key::LMeta);
+        assert_eq!(h.act(Key::Char('c'), true), Some(Action::CopyLast));
+        assert_eq!(h.act(Key::F(13), true), Some(Action::Stop));
+    }
+
+    #[test]
+    fn escape_cancels_text_still_on_its_way() {
+        let flight = Arc::new(Flight::default());
+        let mut h = Harness::new("ctrl+win");
+        h.m = h.m.with_flight(flight.clone());
+        assert_eq!(h.down(Key::Escape), Outcome::default(), "nothing under way");
+        assert_eq!(h.up(Key::Escape), Outcome::default());
+
+        flight.takes_off(1);
+        h.down(Key::LCtrl);
+        assert_eq!(h.down(Key::Escape), Outcome::default(), "Ctrl+Esc is the system's");
+        h.up(Key::Escape);
+        h.up(Key::LCtrl);
+        let cancelled = Outcome { action: Some(Action::CancelPending), swallow: true };
+        assert_eq!(h.down(Key::Escape), cancelled);
+        assert_eq!(h.down(Key::Escape), Outcome { action: None, swallow: true }, "auto-repeat");
+        assert!(h.up(Key::Escape).swallow);
+        assert!(!flight.land(1), "not inserted any more");
+        assert_eq!(h.down(Key::Escape), Outcome::default(), "once; the next Esc is the app's");
+        h.up(Key::Escape);
+
+        // Being inserted already: too late, and the app gets its Esc.
+        flight.takes_off(2);
+        assert!(flight.land(2));
+        assert_eq!(h.down(Key::Escape), Outcome::default());
     }
 
     #[test]
