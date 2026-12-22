@@ -2,12 +2,12 @@
 //! edit control, and the global keyboard hook. GitHub's Windows runners provide an interactive
 //! session; anywhere without one these tests report "SKIPPED" and pass.
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetFocus, VK_C, VK_ESCAPE,
@@ -97,7 +97,12 @@ fn press(inputs: &[INPUT]) -> bool {
 
 /// A focused, empty top-level edit control, or `None` without an interactive desktop.
 fn focused_edit() -> Option<HWND> {
-    let class = wide("EDIT");
+    focused("EDIT")
+}
+
+/// A focused top-level window of this class, or `None` without an interactive desktop.
+fn focused(class: &str) -> Option<HWND> {
+    let class = wide(class);
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -118,6 +123,14 @@ fn focused_edit() -> Option<HWND> {
     if hwnd.is_null() {
         return None;
     }
+    if bring_to_front(hwnd) {
+        return Some(hwnd);
+    }
+    unsafe { DestroyWindow(hwnd) };
+    None
+}
+
+fn bring_to_front(hwnd: HWND) -> bool {
     for _ in 0..20 {
         // Synthetic input makes this process the last one to receive input, which lets it take
         // the foreground. An unassigned key has no side effects (Alt would enter menu mode).
@@ -129,11 +142,10 @@ fn focused_edit() -> Option<HWND> {
         }
         pump_for(Duration::from_millis(50));
         if unsafe { GetForegroundWindow() } == hwnd {
-            return Some(hwnd);
+            return true;
         }
     }
-    unsafe { DestroyWindow(hwnd) };
-    None
+    false
 }
 
 fn window_text(hwnd: HWND) -> String {
@@ -237,7 +249,7 @@ fn paste_inserts_text_and_restores_clipboard() {
         return;
     }
     let text = "Hello from Dictum — ünïcödé ✓, line one. ";
-    let ui = create_ui(false, false).unwrap();
+    let ui = create_ui(false).unwrap();
     let Some(inserted) = insert_and_read(&ui, InsertMethod::Paste, &[text]) else {
         eprintln!("SKIPPED: no interactive desktop");
         return;
@@ -250,7 +262,7 @@ fn paste_inserts_text_and_restores_clipboard() {
 fn async_destroy_clipboard_does_not_wipe_new_offer() {
     let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     let _watchdog = Watchdog::new("async_destroy_clipboard");
-    let ui = create_ui(false, false).unwrap();
+    let ui = create_ui(false).unwrap();
     let owner = ui.hwnd();
     // Make `owner` (this thread) the current clipboard owner, just as `restore` leaves it after
     // a previous dictation.
@@ -285,7 +297,7 @@ fn async_destroy_clipboard_does_not_wipe_new_offer() {
 fn back_to_back_pastes_wait_for_the_restore() {
     let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     let _watchdog = Watchdog::new("back_to_back_pastes");
-    let ui = create_ui(false, false).unwrap();
+    let ui = create_ui(false).unwrap();
     if clipboard::set_text(ui.hwnd(), "keep me too").is_err() {
         eprintln!("SKIPPED: no clipboard");
         return;
@@ -303,7 +315,7 @@ fn back_to_back_pastes_wait_for_the_restore() {
 fn paste_reuses_the_snapshot_taken_while_talking() {
     let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     let _watchdog = Watchdog::new("paste_reuses_snapshot");
-    let ui = create_ui(false, false).unwrap();
+    let ui = create_ui(false).unwrap();
     let owner = ui.hwnd();
     if clipboard::set_text(owner, "before dictation").is_err() {
         eprintln!("SKIPPED: no clipboard");
@@ -365,7 +377,7 @@ fn background_save_renders_delayed_formats() {
     let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     let _watchdog = Watchdog::new("background_save_delayed");
     // Our own window offers text with delayed rendering, like Office or a browser would.
-    let ui = create_ui(false, false).unwrap();
+    let ui = create_ui(false).unwrap();
     let owner = ui.hwnd();
     if clipboard::offer_text(owner, "rendered on request").is_err() {
         eprintln!("SKIPPED: no clipboard");
@@ -403,7 +415,7 @@ fn assert_screenshot_intact(owner: HWND, dib: &[u8], after: &str) {
 fn paste_with_a_screenshot_on_the_clipboard() {
     let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     let _watchdog = Watchdog::new("paste_with_a_screenshot");
-    let ui = create_ui(false, false).unwrap();
+    let ui = create_ui(false).unwrap();
     let owner = ui.hwnd();
     let dib = screenshot_dib();
     if clipboard::set_raw(owner, CF_DIB, &dib).is_err() {
@@ -450,7 +462,7 @@ fn typing_inserts_text_without_touching_clipboard() {
     let owner = create_message_window().unwrap();
     let _ = clipboard::set_text(owner, "untouched");
     let text = "Typed by Dictum: ünïcödé ✓ 😀 ";
-    let ui = create_ui(false, false).unwrap();
+    let ui = create_ui(false).unwrap();
     let Some(inserted) = insert_and_read(&ui, InsertMethod::Type, &[text]) else {
         eprintln!("SKIPPED: no interactive desktop");
         return;
@@ -630,6 +642,69 @@ fn wait_until(done: impl Fn() -> bool) -> bool {
 }
 
 #[test]
+fn a_window_switch_is_noticed() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("window_switch");
+    let Some(first) = focused_edit() else {
+        eprintln!("SKIPPED: no interactive desktop");
+        return;
+    };
+    let target = front_window();
+    assert!(target.is_in_front());
+    let second = focused_edit().expect("a second window comes to the front too");
+    assert!(!target.is_in_front(), "the text would go into the wrong window");
+    assert!(front_window().is_in_front());
+    unsafe { DestroyWindow(second) };
+    assert!(bring_to_front(first));
+    assert!(target.is_in_front(), "back where it was dictated");
+    unsafe { DestroyWindow(first) };
+}
+
+#[test]
+fn text_nobody_took_stays_on_the_clipboard() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("text_nobody_took");
+    let ui = create_ui(false).unwrap();
+    if clipboard::set_text(ui.hwnd(), "before").is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+    // A label: it can have the focus, but ignores Ctrl+V.
+    let Some(label) = focused("STATIC") else {
+        eprintln!("SKIPPED: no interactive desktop");
+        return;
+    };
+    let worker = {
+        let ui = ui.clone();
+        std::thread::spawn(move || insert_text(&ui, "nobody wants me", InsertMethod::Paste, true))
+    };
+    pump_until("the insert", || worker.is_finished());
+    let Err(error) = worker.join().unwrap() else {
+        eprintln!("SKIPPED: something else on this machine reads the clipboard");
+        return;
+    };
+    assert!(error.on_clipboard, "{error}");
+    assert_eq!(clipboard::read_text(ui.hwnd()).as_deref(), Some("nobody wants me"));
+    unsafe { DestroyWindow(label) };
+}
+
+#[test]
+fn copying_the_last_dictation_stays_out_of_the_clipboard_history() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("copy_last");
+    let ui = create_ui(false).unwrap();
+    if copy_text(&ui, "последната диктовка").is_err() {
+        eprintln!("SKIPPED: no clipboard");
+        return;
+    }
+    assert_eq!(clipboard::read_text(ui.hwnd()).as_deref(), Some("последната диктовка"));
+    let format = unsafe { RegisterClipboardFormatW(wide("CanIncludeInClipboardHistory").as_ptr()) };
+    let flag = clipboard::read_format(ui.hwnd(), format).expect("the exclusion mark is there");
+    assert_eq!(flag[..4], [0; 4], "not to be included");
+    assert!(!PASTE.is_busy());
+}
+
+#[test]
 fn hotkey_state_is_read_from_the_keyboard() {
     let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     assert!(!hotkey_held(&Hotkey::parse("ctrl+shift+f13").unwrap()));
@@ -757,7 +832,7 @@ fn indicator_shows_without_taking_focus() {
     };
     let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     let _watchdog = Watchdog::new("indicator");
-    let ui = create_ui(false, true).unwrap();
+    let ui = create_ui(false).unwrap();
     let indicator = ui.indicator as HWND;
     assert!(!indicator.is_null(), "indicator window created");
     let ex_style = unsafe { GetWindowLongPtrW(indicator, GWL_EXSTYLE) } as u32;
@@ -795,5 +870,16 @@ fn indicator_shows_without_taking_focus() {
     ui.set_status(Status::Ready, "Dictum".into(), Phase::Hidden, false);
     pump_for(Duration::from_millis(100));
     assert_eq!(unsafe { IsWindowVisible(indicator) }, 0, "hidden when idle");
+
+    step("a message on its own");
+    ui.set_caption("No sound from Headset Microphone. Is it muted?", Some(Tone::Problem));
+    ui.set_status(Status::Ready, "Dictum".into(), Phase::Notice, false);
+    pump_for(Duration::from_millis(200));
+    assert_ne!(unsafe { IsWindowVisible(indicator) }, 0, "shown");
+    assert_eq!(unsafe { GetForegroundWindow() }, edit, "and the focus stays where it was");
+    ui.set_caption("", None);
+    ui.set_status(Status::Ready, "Dictum".into(), Phase::Hidden, false);
+    pump_for(Duration::from_millis(100));
+    assert_eq!(unsafe { IsWindowVisible(indicator) }, 0);
     unsafe { DestroyWindow(edit) };
 }

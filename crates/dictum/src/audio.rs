@@ -3,6 +3,9 @@
 //! The input stream is opened once and then only paused/resumed, so starting a dictation costs a
 //! few milliseconds instead of a device open. While paused, the OS does not consider the
 //! microphone in use.
+//!
+//! A device that goes away is replaced by the default one at the next recording, and taken back
+//! once it returns ([`Mic::recover`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -46,6 +49,11 @@ struct Live {
     rate: u32,
     device_id: Option<cpal::DeviceId>,
     name: String,
+    /// The preferred microphone wasn't there; this is the default one.
+    fallback: bool,
+    /// The device is gone. Each stream has its own, so a late error of the previous one can't
+    /// condemn the stream that replaced it.
+    failed: Arc<AtomicBool>,
 }
 
 pub struct Mic {
@@ -53,20 +61,13 @@ pub struct Mic {
     live: Option<Live>,
     tx: Sender<Vec<f32>>,
     rx: Receiver<Vec<f32>>,
-    failed: Arc<AtomicBool>,
 }
 
 impl Mic {
     /// `preferred`: empty for the system default device, otherwise part of a device name.
     pub fn new(preferred: &str) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
-        Self {
-            preferred: preferred.trim().to_lowercase(),
-            live: None,
-            tx,
-            rx,
-            failed: Arc::new(AtomicBool::new(false)),
-        }
+        Self { preferred: preferred.trim().to_lowercase(), live: None, tx, rx }
     }
 
     /// Mono chunks at the rate returned by [`Self::start`].
@@ -106,9 +107,47 @@ impl Mic {
         }
     }
 
+    /// The device is gone (or there is none): nothing more will come from it.
+    pub fn has_failed(&self) -> bool {
+        self.live.as_ref().is_none_or(|live| live.failed.load(Ordering::SeqCst))
+    }
+
+    /// The device stopped sending without an error: replace it at the next chance.
+    pub fn mark_failed(&self) {
+        if let Some(live) = &self.live {
+            live.failed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Between recordings, now and then: opens a microphone if there is none that works, and goes
+    /// back to the preferred one if it has returned. Returns whether it opened one.
+    ///
+    /// Costs nothing while the right microphone is open, so the usual start stays instant.
+    pub fn recover(&mut self) -> bool {
+        let returned = || {
+            let devices = cpal::default_host().input_devices().ok()?;
+            devices.into_iter().find(|device| self.is_preferred(device))
+        };
+        let fallback = self.live.as_ref().is_some_and(|live| live.fallback);
+        if !self.has_failed() && !(fallback && returned().is_some()) {
+            return false;
+        }
+        match self.open() {
+            Ok(()) => true,
+            Err(e) => {
+                log::debug!("still no microphone: {e:#}");
+                false
+            }
+        }
+    }
+
+    fn is_preferred(&self, device: &cpal::Device) -> bool {
+        !self.preferred.is_empty() && device.to_string().to_lowercase().contains(&self.preferred)
+    }
+
     fn needs_reopen(&self) -> bool {
         let Some(live) = &self.live else { return true };
-        if self.failed.load(Ordering::SeqCst) {
+        if self.has_failed() {
             return true;
         }
         if self.preferred.is_empty() {
@@ -124,9 +163,9 @@ impl Mic {
 
     fn open(&mut self) -> Result<()> {
         self.live = None;
-        self.failed.store(false, Ordering::SeqCst);
+        let failed = Arc::new(AtomicBool::new(false));
         let host = cpal::default_host();
-        let device = self.pick_device(&host)?;
+        let (device, fallback) = self.pick_device(&host)?;
         let name = device.to_string();
         let config = device.default_input_config().context("microphone has no input configuration")?;
         let rate = config.sample_rate();
@@ -134,33 +173,36 @@ impl Mic {
         let stream_config: cpal::StreamConfig = config.into();
 
         let stream = match config.sample_format() {
-            SampleFormat::F32 => self.build::<f32>(&device, stream_config, channels),
-            SampleFormat::I16 => self.build::<i16>(&device, stream_config, channels),
-            SampleFormat::I32 => self.build::<i32>(&device, stream_config, channels),
-            SampleFormat::U16 => self.build::<u16>(&device, stream_config, channels),
-            SampleFormat::U8 => self.build::<u8>(&device, stream_config, channels),
-            SampleFormat::I8 => self.build::<i8>(&device, stream_config, channels),
-            SampleFormat::F64 => self.build::<f64>(&device, stream_config, channels),
+            SampleFormat::F32 => self.build::<f32>(&device, stream_config, channels, failed.clone()),
+            SampleFormat::I16 => self.build::<i16>(&device, stream_config, channels, failed.clone()),
+            SampleFormat::I32 => self.build::<i32>(&device, stream_config, channels, failed.clone()),
+            SampleFormat::U16 => self.build::<u16>(&device, stream_config, channels, failed.clone()),
+            SampleFormat::U8 => self.build::<u8>(&device, stream_config, channels, failed.clone()),
+            SampleFormat::I8 => self.build::<i8>(&device, stream_config, channels, failed.clone()),
+            SampleFormat::F64 => self.build::<f64>(&device, stream_config, channels, failed.clone()),
             other => bail!("unsupported sample format {other}"),
         }?;
         // Some backends start streams on creation; stay idle until a dictation starts.
         let _ = stream.pause();
         log::info!("microphone: {name} ({rate} Hz, {channels} ch, {})", config.sample_format());
-        self.live = Some(Live { stream, rate, device_id: device.id().ok(), name });
+        self.live = Some(Live { stream, rate, device_id: device.id().ok(), name, fallback, failed });
         Ok(())
     }
 
-    fn pick_device(&self, host: &cpal::Host) -> Result<cpal::Device> {
-        if !self.preferred.is_empty() {
-            let devices = host.input_devices().context("failed to list microphones")?;
-            for device in devices {
-                if device.to_string().to_lowercase().contains(&self.preferred) {
-                    return Ok(device);
-                }
+    /// The microphone to use, and whether it only stands in for the preferred one.
+    fn pick_device(&self, host: &cpal::Host) -> Result<(cpal::Device, bool)> {
+        let fallback = !self.preferred.is_empty();
+        if fallback {
+            let mut devices = host.input_devices().context("failed to list microphones")?;
+            if let Some(device) = devices.find(|device| self.is_preferred(device)) {
+                return Ok((device, false));
             }
+        }
+        let device = host.default_input_device().ok_or_else(|| anyhow!("no microphone found"))?;
+        if fallback {
             log::warn!("no microphone matches `{}`; using the default", self.preferred);
         }
-        host.default_input_device().ok_or_else(|| anyhow!("no microphone found"))
+        Ok((device, fallback))
     }
 
     fn build<T>(
@@ -168,13 +210,13 @@ impl Mic {
         device: &cpal::Device,
         config: cpal::StreamConfig,
         channels: usize,
+        failed: Arc<AtomicBool>,
     ) -> Result<cpal::Stream>
     where
         T: SizedSample,
         f32: FromSample<T>,
     {
         let tx = self.tx.clone();
-        let failed = self.failed.clone();
         let stream = device.build_input_stream(
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {

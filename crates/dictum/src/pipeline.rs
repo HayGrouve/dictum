@@ -32,6 +32,7 @@ use dictum_engine::{
     Vad,
 };
 
+use crate::flight::Flight;
 use crate::hotkey::Style;
 use crate::polish::{Pending, Polisher};
 
@@ -452,6 +453,7 @@ pub struct Worker<T: Transcriber> {
     trailing_space: bool,
     polisher: Option<Arc<Polisher>>,
     preview: Option<Preview>,
+    flight: Arc<Flight>,
     sessions: HashMap<SessionId, SessionState>,
 }
 
@@ -464,6 +466,7 @@ impl<T: Transcriber> Worker<T> {
             trailing_space,
             polisher: None,
             preview: None,
+            flight: Arc::default(),
             sessions: HashMap::new(),
         }
     }
@@ -471,6 +474,12 @@ impl<T: Transcriber> Worker<T> {
     /// Sends each dictation's text so far to `preview` while it is being transcribed.
     pub fn with_preview(mut self, preview: Option<Preview>) -> Self {
         self.preview = preview;
+        self
+    }
+
+    /// Spares dictations that were cancelled after the release the rest of the work.
+    pub fn with_flight(mut self, flight: Arc<Flight>) -> Self {
+        self.flight = flight;
         self
     }
 
@@ -537,6 +546,9 @@ impl<T: Transcriber> Worker<T> {
                 self.spec.forget(session);
                 None
             }
+            Job::Finish { session, released, .. } if self.flight.is_cancelled(session) => {
+                Some(self.nothing(session, released))
+            }
             Job::Finish { session, mut segments, released } => {
                 let mut speculation =
                     if self.spec.has_transcripts(session) { Speculation::Miss } else { Speculation::None };
@@ -552,6 +564,10 @@ impl<T: Transcriber> Worker<T> {
                         speculation = Speculation::Hit;
                     }
                     self.sessions.entry(session).or_default().parts.push(text);
+                }
+                if self.flight.is_cancelled(session) {
+                    // Above all, don't send its text off to be polished.
+                    return Some(self.nothing(session, released));
                 }
                 self.spec.forget(session);
                 let state = self.sessions.remove(&session).unwrap_or_default();
@@ -591,6 +607,14 @@ impl<T: Transcriber> Worker<T> {
                 None
             }
         }
+    }
+
+    /// Forgets a cancelled session; the output still hears that it is over.
+    fn nothing(&mut self, session: SessionId, released: Instant) -> Done {
+        self.sessions.remove(&session);
+        self.spec.forget(session);
+        let latency = released.elapsed();
+        Done { session, text: None, polish: None, latency, speculation: Speculation::None }
     }
 
     /// Starts rewriting the text the dictation would have if it ended at this (long) pause, where
@@ -1098,6 +1122,53 @@ mod tests {
         assert_eq!(direct, 0);
         // One rewrite per long pause, none at the release: the last pause's rewrite is the result.
         assert_eq!(shout.0.load(Ordering::SeqCst), rewrites_before(&audio));
+    }
+
+    #[test]
+    fn a_dictation_cancelled_after_the_release_is_not_polished() {
+        // Transcribing blocks until the test has cancelled.
+        struct Slow(Receiver<()>);
+        impl Transcriber for Slow {
+            fn transcribe(&mut self, _: &[f32], interrupt: Option<&Interrupt>) -> Result<Option<String>> {
+                if interrupt.is_some() {
+                    return Ok(None);
+                }
+                self.0.recv().unwrap();
+                Ok(Some("text".into()))
+            }
+        }
+        let shout = Arc::new(Shout::default());
+        let flight = Arc::new(Flight::default());
+        let (go, wait) = crossbeam_channel::unbounded();
+        let leftover = wait.clone();
+        let (jobs, jobs_rx) = crossbeam_channel::unbounded();
+        let (done_tx, done) = crossbeam_channel::unbounded();
+        let spec = SpecControl::new().unwrap();
+        let worker = Worker::new(Slow(wait), spec.clone(), TextOptions::default(), true)
+            .with_polisher(Some(Polisher::new(shout.clone(), Duration::from_secs(5))))
+            .with_flight(flight.clone());
+        let worker = std::thread::spawn(move || worker.run(jobs_rx, done_tx));
+        let mut dictation = Dictation::new(jobs, spec, Some(Vad::new().unwrap()));
+        for cancel in [true, false] {
+            dictation.start(16_000, Style::Polish);
+            feed(&mut dictation, &jfk_until(2.4));
+            flight.takes_off(dictation.session());
+            dictation.stop(Instant::now()).unwrap();
+            assert_eq!(cancel && flight.cancel(), cancel);
+            go.send(()).unwrap();
+            let done = done.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(done.session, dictation.session(), "the output still hears of it");
+            assert_eq!((done.text.is_none(), done.polish.is_none()), (cancel, cancel));
+            if let Some(pending) = done.polish {
+                pending.wait().unwrap();
+            } else {
+                // Not used if the cancel came before the transcription.
+                while leftover.try_recv().is_ok() {}
+            }
+        }
+        drop(dictation);
+        worker.join().unwrap();
+        assert_eq!(shout.0.load(Ordering::SeqCst), 1, "only the one that wasn't cancelled");
     }
 
     #[test]

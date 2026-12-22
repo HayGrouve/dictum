@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! keyboard hook ─Command─► controller ─Job─► worker ─Done─► output
-//! (main thread)            mic + VAD          Parakeet       wait for keys up, insert text
+//! (own thread)             mic + VAD          Parakeet       wait for keys up, insert text
 //! ```
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,26 +13,30 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, select};
 use dictum_engine::{Parakeet, Vad};
 
-use crate::activity::{self, Activity};
+use crate::activity::{self, Activity, Loading, Problem};
 use crate::audio::Mic;
 use crate::config::{Config, InsertMethod};
-use crate::hotkey::{Action, Hotkey, Style};
+use crate::flight::Flight;
+use crate::hotkey::{Action, Hotkey, Machine, Style};
+use crate::notice::{self, CopyHint, Notice};
 use crate::paths::Paths;
 use crate::pipeline::{Dictation, Done, Preview, SessionId, SpecControl, Stopped, Worker};
-use crate::platform::{self, SnapshotTicket, Ui};
-use crate::polish::{Pending, Polisher};
+use crate::platform::{self, SnapshotTicket, Target, Ui};
+use crate::polish::Polisher;
 use crate::ui::Cue;
+use crate::watch::{Event, Watch};
 
 #[derive(Debug)]
 pub enum Command {
     Hotkey(Action),
+    /// Tray menu → Copy last dictation.
+    CopyLast,
     Quit,
 }
 
-/// Turns app state into the tray icon + tooltip and the indicator.
+/// Turns app state into the tray icon + tooltip and what is on screen.
 pub struct Board {
     ui: Ui,
-    hotkey: String,
     state: Mutex<Activity>,
 }
 
@@ -40,11 +44,32 @@ impl Board {
     fn update(&self, f: impl FnOnce(&mut Activity)) {
         let mut state = self.state.lock().unwrap();
         f(&mut state);
-        let view = state.view(&self.hotkey);
-        self.ui.set_caption(&view.caption);
+        self.show(&state);
+    }
+
+    fn notify(&self, notice: Notice) {
+        self.update(|s| s.notify(notice));
+    }
+
+    /// Moves the messages on screen along; call it often.
+    fn tick(&self) {
+        let blocked = self.ui.blocked();
+        let mut state = self.state.lock().unwrap();
+        if state.tick(Instant::now(), blocked) {
+            self.show(&state);
+        }
+    }
+
+    fn show(&self, state: &Activity) {
+        let view = state.view();
+        self.ui.set_caption(&view.caption, view.tone);
         self.ui.set_status(view.status, view.tooltip, view.phase, view.fresh_wait);
     }
 }
+
+/// The last finished dictation, for when its text ended up nowhere (or in the wrong place). In
+/// memory only: it is never written to disk or to the log, and gone when Dictum quits.
+type LastDictation = Arc<Mutex<Option<String>>>;
 
 pub fn run() -> Result<()> {
     let paths = Paths::new()?;
@@ -56,19 +81,18 @@ pub fn run() -> Result<()> {
     std::panic::set_hook(Box::new(|info| log::error!("panic: {info}")));
     remove_update_leftovers();
 
-    let (config, config_error) = match Config::load_or_create(&paths.config_file) {
-        Ok(c) => (c, None),
-        Err(e) => {
-            log::error!("{e:#}");
-            (Config::default(), Some(format!("settings error, using defaults ({e})")))
-        }
-    };
+    let first_run = !paths.config_file.exists();
+    let mut settings_errors = Vec::new();
+    let config = Config::load_or_create(&paths.config_file).unwrap_or_else(|e| {
+        log::error!("{e:#}");
+        settings_errors.push(format!("settings not loaded, using the defaults: {}", e.root_cause()));
+        Config::default()
+    });
     let (bindings, key_problems) = config.bindings();
     for problem in &key_problems {
         log::warn!("{problem}");
+        settings_errors.push(problem.to_string());
     }
-    let config_error =
-        config_error.or_else(|| key_problems.first().map(|problem| format!("settings: {problem}")));
     log::info!(
         "hotkey: {} (hands-free: {:?}, cancel: {:?})",
         bindings.hotkey,
@@ -91,15 +115,21 @@ pub fn run() -> Result<()> {
         },
     };
 
-    let ui = platform::create_ui(config.sounds, config.indicator)?;
-    let board = Arc::new(Board {
-        ui: ui.clone(),
-        hotkey: match &bindings.polish {
-            Some(polish) => format!("{} (or {polish} for a polished prompt)", bindings.hotkey),
-            None => bindings.hotkey.to_string(),
-        },
-        state: Mutex::new(Activity::starting(config_error.or(polish_error))),
-    });
+    let ui = platform::create_ui(config.sounds)?;
+    let mut activity = Activity::starting(
+        bindings.hotkey.to_string(),
+        bindings.polish.as_ref().map(Hotkey::to_string),
+        config.indicator,
+        first_run,
+    );
+    if let Some(error) = settings_errors.first() {
+        activity.fail(Problem::Settings, error.clone());
+        activity.notify(notice::settings(error));
+    }
+    if let Some(error) = polish_error {
+        activity.fail(Problem::Polish, error);
+    }
+    let board = Arc::new(Board { ui: ui.clone(), state: Mutex::new(activity) });
     board.update(|_| {});
 
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Command>();
@@ -107,6 +137,7 @@ pub fn run() -> Result<()> {
     let (done_tx, done_rx) = crossbeam_channel::unbounded::<Done>();
     let spec = SpecControl::new()?;
     let ready = Arc::new(AtomicBool::new(false));
+    let flight = Arc::new(Flight::default());
 
     // Worker: make sure the model is there, load it, then transcribe jobs forever.
     {
@@ -115,6 +146,7 @@ pub fn run() -> Result<()> {
         let ready = ready.clone();
         let spec = spec.clone();
         let polisher = polisher.clone();
+        let flight = flight.clone();
         let models_dir = config.model_dir.clone().unwrap_or(paths.models_dir.clone());
         let preview: Option<Preview> = (config.indicator && config.live_preview).then(|| {
             let board = board.clone();
@@ -128,69 +160,43 @@ pub fn run() -> Result<()> {
                     Ok(engine) => break engine,
                     Err(e) => {
                         log::error!("{e:#}; retrying in {}s", delay.as_secs());
-                        board.update(|s| {
-                            s.loading = None;
-                            s.error = Some(format!("{e}; retrying in {}s", delay.as_secs()));
-                        });
+                        board.update(|s| s.loading_failed(&e.to_string(), delay));
                         std::thread::sleep(delay);
                         delay = (delay * 2).min(Duration::from_secs(300));
-                        board.update(|s| s.error = None);
                     }
                 }
             };
             ready.store(true, Ordering::SeqCst);
-            board.update(|s| s.loading = None);
+            board.update(Activity::loaded);
             Worker::new(engine, spec, config.text_options(), config.trailing_space)
                 .with_polisher(polisher)
                 .with_preview(preview)
+                .with_flight(flight)
                 .run(job_rx, done_tx);
         });
     }
 
-    let snapshot_owner = SnapshotOwner::default();
+    let last = LastDictation::default();
+    let stopped = StoppedDictations::default();
 
     // Output: insert finished dictations in order.
     {
-        let config = config.clone();
-        let board = board.clone();
-        let ui = ui.clone();
-        let snapshot_owner = snapshot_owner.clone();
+        let output = Output {
+            method: config.insert_method,
+            restore_clipboard: config.restore_clipboard,
+            copy_hint: CopyHint { hotkey: bindings.copy_last.as_ref().map(Hotkey::to_string) },
+            ui: ui.clone(),
+            board: board.clone(),
+            flight: flight.clone(),
+            last: last.clone(),
+            stopped: stopped.clone(),
+        };
         spawn("output", move || {
             for done in done_rx {
-                let text = match (done.text, done.polish) {
-                    (Some(plain), Some(pending)) => {
-                        Some(polished_or_plain(done.session, plain, pending, &ui))
-                    }
-                    (text, _) => text,
-                };
-                if let Some(text) = text {
-                    platform::wait_for_modifiers_released(Duration::from_millis(1500));
-                    let started = Instant::now();
-                    match platform::insert_text(&ui, &text, config.insert_method, config.restore_clipboard) {
-                        Ok(()) => log::info!(
-                            "inserted {} chars (text ready {:.0?} after release, {}, insert took {:.0?})",
-                            text.chars().count(),
-                            done.latency,
-                            done.speculation,
-                            started.elapsed()
-                        ),
-                        Err(e) => {
-                            log::error!("failed to insert text: {e:#}");
-                            ui.cue(Cue::Error);
-                        }
-                    }
-                } else {
-                    log::info!("nothing recognised");
-                    // Only this dictation's snapshot: a newer one may be recording already.
-                    let owner = *snapshot_owner.lock().unwrap();
-                    if let Some((session, ticket)) = owner
-                        && session == done.session
-                    {
-                        platform::discard_clipboard_snapshot(ticket);
-                    }
-                }
+                let session = done.session;
+                output.deliver(done);
                 // Covers the wait for the rewrite too: the indicator stays violet until now.
-                board.update(Activity::finished);
+                output.board.update(|s| s.finished(session));
             }
         });
     }
@@ -201,6 +207,7 @@ pub fn run() -> Result<()> {
         let ui = ui.clone();
         let hotkeys = Hotkeys { plain: bindings.hotkey.clone(), polish: bindings.polish.clone() };
         let config = config.clone();
+        let flight = flight.clone();
         spawn("controller", move || {
             let vad = match Vad::new() {
                 Ok(vad) => Some(vad),
@@ -219,18 +226,25 @@ pub fn run() -> Result<()> {
                 board,
                 ready,
                 mic,
+                watch: Watch::new(Instant::now()),
                 dictation,
                 mode: Mode::Idle,
                 polisher,
                 warm_at: None,
                 snapshot: None,
-                snapshot_owner,
+                stopped,
+                flight,
+                last,
             }
             .run(cmd_rx);
         });
     }
 
-    let restart = platform::run(&ui, bindings, cmd_tx, &paths)?;
+    let machine = Machine::new(bindings.hotkey, bindings.hands_free, bindings.cancel)
+        .with_polish(bindings.polish)
+        .with_copy(bindings.copy_last)
+        .with_flight(flight);
+    let restart = platform::run(&ui, machine, cmd_tx, &paths)?;
     drop(_instance);
     if restart {
         log::info!("restarting");
@@ -241,25 +255,113 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// The rewrite if it arrives in time, otherwise the plain text.
-fn polished_or_plain(session: SessionId, plain: String, pending: Pending, ui: &Ui) -> String {
-    let started = Instant::now();
-    match pending.wait() {
-        Ok(mut polished) => {
-            log::info!(
-                "dictation {session}: polished text arrived {:.0?} after the transcript",
-                started.elapsed()
-            );
-            if plain.ends_with(char::is_whitespace) {
-                polished.push(' ');
+/// What the output needs to know about a dictation that was stopped, besides its text.
+struct StoppedDictation {
+    session: SessionId,
+    /// Its clipboard snapshot, to drop if it doesn't paste.
+    snapshot: Option<SnapshotTicket>,
+    /// Where its text belongs, for a polished prompt: that one takes seconds, so the user may
+    /// have moved on to another window meanwhile.
+    target: Option<Target>,
+}
+
+type StoppedDictations = Arc<Mutex<Vec<StoppedDictation>>>;
+
+/// Puts finished dictations where they belong.
+struct Output {
+    method: InsertMethod,
+    restore_clipboard: bool,
+    copy_hint: CopyHint,
+    ui: Ui,
+    board: Arc<Board>,
+    flight: Arc<Flight>,
+    last: LastDictation,
+    stopped: StoppedDictations,
+}
+
+impl Output {
+    fn deliver(&self, done: Done) {
+        let session = done.session;
+        let stopped = {
+            let mut stopped = self.stopped.lock().unwrap();
+            stopped.iter().position(|s| s.session == session).map(|i| stopped.remove(i))
+        };
+        let (snapshot, target) = stopped.map_or((None, None), |s| (s.snapshot, s.target));
+        if !self.insert(done, target)
+            && let Some(ticket) = snapshot
+        {
+            // Only this dictation's: a newer one may be recording already.
+            platform::discard_clipboard_snapshot(ticket);
+        }
+    }
+
+    /// Returns whether an insertion was attempted.
+    fn insert(&self, done: Done, target: Option<Target>) -> bool {
+        let session = done.session;
+        let cancelled = || {
+            log::info!("dictation {session} cancelled before its text was in");
+            false
+        };
+        let (latency, speculation) = (done.latency, done.speculation);
+        let Some(text) = done.text else {
+            // From here on, Esc is the app's again.
+            if !self.flight.land(session) {
+                return cancelled();
             }
-            polished
+            log::info!("nothing recognised");
+            return false;
+        };
+        let text = match done.polish {
+            None => text,
+            Some(pending) => {
+                let started = Instant::now();
+                match pending.wait_unless(|| self.flight.is_cancelled(session)) {
+                    None => return cancelled(),
+                    Some(Ok(mut polished)) => {
+                        log::info!(
+                            "dictation {session}: polished text arrived {:.0?} after the transcript",
+                            started.elapsed()
+                        );
+                        if text.ends_with(char::is_whitespace) {
+                            polished.push(' ');
+                        }
+                        polished
+                    }
+                    Some(Err(e)) => {
+                        log::warn!("dictation {session}: polish failed, inserting the plain text: {e:#}");
+                        self.ui.cue(Cue::Error);
+                        text
+                    }
+                }
+            }
+        };
+        platform::wait_for_modifiers_released(Duration::from_millis(1500));
+        // The last moment to cancel: once this succeeds, Esc goes to the app again.
+        if !self.flight.land(session) {
+            return cancelled();
         }
-        Err(e) => {
-            log::warn!("dictation {session}: polish failed, inserting the plain text: {e:#}");
-            ui.cue(Cue::Error);
-            plain
+        *self.last.lock().unwrap() = Some(text.clone());
+        self.ui.enable_copy_last();
+        if target.is_some_and(|target| !target.is_in_front()) {
+            log::warn!("dictation {session}: another window is in front now; not inserted");
+            self.ui.cue(Cue::Error);
+            self.board.notify(notice::other_window(&self.copy_hint));
+            return false;
         }
+        let started = Instant::now();
+        match platform::insert_text(&self.ui, &text, self.method, self.restore_clipboard) {
+            Ok(()) => log::info!(
+                "inserted {} chars (text ready {latency:.0?} after release, {speculation}, insert took {:.0?})",
+                text.chars().count(),
+                started.elapsed()
+            ),
+            Err(e) => {
+                log::error!("failed to insert text: {e}");
+                self.ui.cue(Cue::Error);
+                self.board.notify(notice::not_inserted(e.on_clipboard, &self.copy_hint));
+            }
+        }
+        true
     }
 }
 
@@ -288,19 +390,18 @@ fn load_engine(config: &Config, models_dir: &std::path::Path, board: &Board) -> 
     if !spec.is_installed(&dir) {
         log::info!("downloading speech model to {}", dir.display());
         let total_mb = spec.total_size() / 1_000_000;
+        board.update(|s| s.loading(Loading::Downloading { percent: 0, total_mb }));
         let mut last_percent = u64::MAX;
         spec.download(&dir, &AtomicBool::new(false), |done, total| {
             let percent = done * 100 / total.max(1);
             if percent != last_percent {
                 last_percent = percent;
-                board.update(|s| {
-                    s.loading = Some(format!("downloading speech model ({percent}% of {total_mb} MB)…"))
-                });
+                board.update(|s| s.loading(Loading::Downloading { percent, total_mb }));
             }
         })
         .context("could not download the speech model")?;
     }
-    board.update(|s| s.loading = Some("loading speech model…".into()));
+    board.update(|s| s.loading(Loading::Model));
     let started = Instant::now();
     let engine = Parakeet::load(&dir, &config.engine_options())?;
     log::info!("speech model ready in {:.2?}", started.elapsed());
@@ -319,6 +420,9 @@ const MIN_HOLD: Duration = Duration::from_millis(250);
 /// A polished dictation pre-connects to the API once it has lasted this long: past the 300 ms in
 /// which the hotkey can still turn out to be part of another shortcut (Option+E and the like).
 const WARM_AFTER: Duration = Duration::from_millis(350);
+/// How often to look for a working (or the preferred) microphone between recordings.
+const RECOVER_EVERY: Duration = Duration::from_secs(3);
+const TICK: Duration = Duration::from_millis(100);
 /// Hotkey physically up this long without a release event from the hook: stop anyway.
 const MISSED_RELEASE: Duration = Duration::from_millis(500);
 
@@ -336,6 +440,8 @@ struct Controller {
     board: Arc<Board>,
     ready: Arc<AtomicBool>,
     mic: Mic,
+    /// Whether the microphone delivers, for the current recording.
+    watch: Watch,
     dictation: Dictation,
     mode: Mode,
     /// Pre-connects once a polished dictation has outlived the other-shortcut window.
@@ -343,39 +449,52 @@ struct Controller {
     warm_at: Option<Instant>,
     /// The current recording's clipboard snapshot (pasting with `restore_clipboard`).
     snapshot: Option<SnapshotTicket>,
-    snapshot_owner: SnapshotOwner,
+    stopped: StoppedDictations,
+    flight: Arc<Flight>,
+    last: LastDictation,
 }
-
-/// The stopped dictation the clipboard snapshot was taken for, so the output thread can drop it
-/// if that dictation recognises nothing.
-type SnapshotOwner = Arc<Mutex<Option<(SessionId, SnapshotTicket)>>>;
 
 impl Controller {
     fn run(mut self, commands: Receiver<Command>) {
         self.mic.warm_up();
         let chunks = self.mic.chunks().clone();
         let mut released_since: Option<Instant> = None;
+        let mut recovered = Instant::now();
+        let mut ticked = Instant::now();
         loop {
             select! {
                 recv(commands) -> cmd => match cmd {
                     Ok(Command::Hotkey(action)) => self.on_action(action),
+                    Ok(Command::CopyLast) => self.copy_last(),
                     Ok(Command::Quit) | Err(_) => break,
                 },
                 recv(chunks) -> chunk => {
                     if let Ok(chunk) = chunk
                         && self.dictation.is_recording() {
                             self.ui.level(&chunk);
+                            self.watch.audio(&chunk, Instant::now());
                             if let Err(e) = self.dictation.feed(&chunk) {
                                 log::error!("audio processing failed: {e:#}");
                             }
                         }
                 },
-                default(Duration::from_millis(100)) => {}
+                default(TICK) => {}
             }
 
+            if ticked.elapsed() >= TICK {
+                ticked = Instant::now();
+                self.board.tick();
+            }
             if !self.dictation.is_recording() {
+                if recovered.elapsed() >= RECOVER_EVERY {
+                    if self.mic.recover() {
+                        self.board.update(|s| s.resolved(Problem::Microphone));
+                    }
+                    recovered = Instant::now();
+                }
                 continue;
             }
+            self.check_microphone();
             if let Some(at) = self.warm_at
                 && Instant::now() >= at
             {
@@ -412,6 +531,66 @@ impl Controller {
         }
     }
 
+    /// Tells the user about a microphone that is silent or gone while they speak.
+    fn check_microphone(&mut self) {
+        let Some(event) = self.watch.check(Instant::now(), self.mic.has_failed()) else { return };
+        match event {
+            Event::Silent => {
+                log::warn!("no sound from {}", self.mic_name());
+                let warning = notice::silent(&self.mic_name());
+                self.board.update(|s| s.warn(Some(warning)));
+            }
+            Event::SoundAgain => self.board.update(|s| s.warn(None)),
+            Event::Stalled => {
+                log::error!("{} stopped sending audio", self.mic_name());
+                // The next recording opens a microphone afresh.
+                self.mic.mark_failed();
+                if self.mode == Mode::HandsFree {
+                    // Nobody is holding a key: end it here, with what there is.
+                    self.ui.cue(Cue::Error);
+                    self.ui.reset_hotkey();
+                    self.stop(Instant::now());
+                    if self.watch.got_audio() {
+                        self.board.notify(notice::microphone_lost_hands_free());
+                    }
+                } else {
+                    let warning = if self.watch.got_audio() {
+                        notice::microphone_lost()
+                    } else {
+                        notice::silent(&self.mic_name())
+                    };
+                    self.board.update(|s| s.warn(Some(warning)));
+                }
+            }
+        }
+    }
+
+    fn mic_name(&self) -> String {
+        self.mic.device_name().unwrap_or("the microphone").to_string()
+    }
+
+    /// Puts the last dictation on the clipboard, off this thread: another app may be holding it.
+    fn copy_last(&self) {
+        let Some(text) = self.last.lock().unwrap().clone() else {
+            self.board.notify(notice::nothing_to_copy());
+            return;
+        };
+        let (ui, board) = (self.ui.clone(), self.board.clone());
+        spawn("copy last", move || {
+            board.notify(match platform::copy_text(&ui, &text) {
+                Ok(()) => {
+                    log::info!("copied the last dictation");
+                    notice::copied()
+                }
+                Err(e) => {
+                    log::error!("could not copy the last dictation: {e:#}");
+                    ui.cue(Cue::Error);
+                    notice::not_copied()
+                }
+            });
+        });
+    }
+
     /// What the current recording's text will become, as the tray and the indicator show it.
     fn shown_style(&self) -> Style {
         activity::shown(self.style, self.polisher.is_some())
@@ -432,7 +611,7 @@ impl Controller {
                 self.style = style;
                 self.dictation.set_style(style);
                 let shown = self.shown_style();
-                self.board.update(|s| s.recording = Some(shown));
+                self.board.update(|s| s.restyled(shown));
                 if style == Style::Polish {
                     self.warm_at.get_or_insert_with(|| Instant::now() + WARM_AFTER);
                 }
@@ -442,7 +621,7 @@ impl Controller {
             Action::LockHandsFree => {
                 if self.dictation.is_recording() {
                     self.mode = Mode::HandsFree;
-                    self.board.update(|s| s.hands_free = true);
+                    self.board.update(Activity::locked_hands_free);
                     self.ui.cue(Cue::Lock);
                 }
             }
@@ -460,14 +639,25 @@ impl Controller {
                     log::debug!("hotkey was part of another shortcut");
                 }
             }
-            // Handled once the app keeps the last dictation.
-            Action::CancelPending | Action::CopyLast => {}
+            Action::CancelPending => {
+                self.board.update(|s| s.drop_pending(|session| self.flight.is_cancelled(session)));
+                self.ui.cue(Cue::Cancel);
+                log::info!("cancelled the text on its way");
+            }
+            Action::CopyLast => {
+                // `ctrl+win+c` starts out as the hotkey `ctrl+win`: that wasn't a dictation.
+                if matches!(self.mode, Mode::Holding { .. }) {
+                    self.discard();
+                }
+                self.copy_last();
+            }
         }
     }
 
     fn start(&mut self, style: Style) {
         if !self.ready.load(Ordering::SeqCst) {
             self.ui.cue(Cue::Error);
+            self.board.update(Activity::pressed_too_early);
             log::warn!("dictation requested before the speech model is ready");
             return;
         }
@@ -477,13 +667,11 @@ impl Controller {
                 self.dictation.start(rate, style);
                 log::debug!("recording started with {} ({style:?})", self.hotkey());
                 self.mode = Mode::Holding { since: Instant::now() };
+                self.watch = Watch::new(Instant::now());
                 self.warm_at = (style == Style::Polish).then(|| Instant::now() + WARM_AFTER);
                 let shown = self.shown_style();
                 let session = self.dictation.session();
-                self.board.update(|s| {
-                    s.recording = Some(shown);
-                    s.session = session;
-                });
+                self.board.update(|s| s.started(session, shown));
                 self.ui.cue(Cue::Start);
                 let restores =
                     self.config.insert_method == InsertMethod::Paste && self.config.restore_clipboard;
@@ -493,7 +681,10 @@ impl Controller {
                 log::error!("cannot record: {e:#}");
                 self.ui.reset_hotkey();
                 self.ui.cue(Cue::Error);
-                self.board.update(|s| s.error = Some(format!("microphone unavailable ({e})")));
+                self.board.update(|s| {
+                    s.fail(Problem::Microphone, format!("microphone unavailable ({e})"));
+                    s.notify(notice::no_microphone(&e.to_string()));
+                });
             }
         }
     }
@@ -509,6 +700,9 @@ impl Controller {
             self.discard();
             return;
         }
+        let session = self.dictation.session();
+        // First of all, so that an Esc from now on is about this dictation.
+        self.flight.takes_off(session);
         self.mic.stop();
         // Audio captured right before the release is still in the channel.
         while let Ok(chunk) = self.mic.chunks().try_recv() {
@@ -519,35 +713,35 @@ impl Controller {
         self.mode = Mode::Idle;
         self.warm_at = None;
         // Every successful stop sends the worker exactly one `Finish`, and the output thread
-        // takes the pending entry off when that result is done. A short dictation can come back
-        // before `dictation.stop` even returns, so the entry goes in first: added afterwards it
-        // could be taken off before it was there, leaving the indicator waiting for ever. A
-        // failed stop sends nothing, so its entry comes off again; it is still the last one, as
-        // only this thread adds entries.
+        // takes these entries off when that result is done. A short dictation can come back
+        // before `dictation.stop` even returns, so they go in first: added afterwards they could
+        // be looked for before they were there, leaving the indicator waiting for ever. A failed
+        // stop sends nothing, so they come off again.
         let shown = self.shown_style();
-        self.board.update(|s| {
-            s.error = None;
-            s.stopped(shown);
-        });
-        let stopped = self.dictation.stop(released);
-        if stopped.is_err() {
-            self.board.update(Activity::unqueue_last);
-        }
-        match stopped {
-            Ok(Stopped::Pending(session)) => {
-                if let Some(ticket) = self.snapshot.take() {
-                    *self.snapshot_owner.lock().unwrap() = Some((session, ticket));
-                }
+        let target = (shown == Style::Polish).then(platform::front_window);
+        let snapshot = self.snapshot.take();
+        self.stopped.lock().unwrap().push(StoppedDictation { session, snapshot, target });
+        self.board.update(|s| s.stopped(shown));
+        match self.dictation.stop(released) {
+            Ok(Stopped::Pending(_)) => {
                 self.ui.cue(Cue::Stop);
                 log::info!("recorded {:.1}s{kind}", recorded.as_secs_f64());
             }
             Ok(Stopped::NoSpeech) => {
-                self.discard_snapshot();
                 self.ui.cue(Cue::Cancel);
                 log::info!("recorded {:.1}s{kind} without speech", recorded.as_secs_f64());
+                if self.watch.was_silent(Instant::now()) {
+                    let name = self.mic_name();
+                    self.board.notify(notice::was_silent(&name));
+                }
             }
             Err(e) => {
-                self.discard_snapshot();
+                self.flight.land(session);
+                self.stopped.lock().unwrap().retain(|s| s.session != session);
+                self.board.update(|s| s.finished(session));
+                if let Some(ticket) = snapshot {
+                    platform::discard_clipboard_snapshot(ticket);
+                }
                 self.ui.cue(Cue::Error);
                 log::error!("failed to finish recording: {e:#}");
             }

@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use serde_json::{Value, json};
 
@@ -217,15 +217,30 @@ impl Pending {
     }
 
     /// The rewritten text, or why there is none by the deadline.
+    #[cfg(test)]
     pub fn wait(self) -> Result<String> {
-        let result = match self.deadline {
-            Some(deadline) => self.rx.recv_deadline(deadline),
-            None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        match result {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => bail!("timed out"),
-            Err(RecvTimeoutError::Disconnected) => bail!("the request was lost"),
+        self.wait_unless(|| false).expect("not cancelled")
+    }
+
+    /// The rewritten text, or why there is none by the deadline; `None` as soon as `cancelled`
+    /// says that nobody wants it any more.
+    pub fn wait_unless(self, cancelled: impl Fn() -> bool) -> Option<Result<String>> {
+        /// How often to ask.
+        const STEP: Duration = Duration::from_millis(50);
+        loop {
+            if cancelled() {
+                return None;
+            }
+            let step = Instant::now() + STEP;
+            let result = self.rx.recv_deadline(self.deadline.map_or(step, |deadline| deadline.min(step)));
+            return Some(match result {
+                Ok(result) => result,
+                Err(RecvTimeoutError::Timeout) if self.deadline.is_none_or(|d| Instant::now() < d) => {
+                    continue;
+                }
+                Err(RecvTimeoutError::Timeout) => Err(anyhow!("timed out")),
+                Err(RecvTimeoutError::Disconnected) => Err(anyhow!("the request was lost")),
+            });
         }
     }
 }
@@ -434,6 +449,22 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn waiting_ends_when_the_dictation_is_cancelled() {
+        struct Never;
+        impl Rewrite for Never {
+            fn rewrite(&self, _: &str) -> Result<String> {
+                std::thread::sleep(Duration::from_secs(5));
+                bail!("unused")
+            }
+        }
+        let pending = Polisher::new(Arc::new(Never), Duration::from_secs(5)).start("hello".into());
+        let started = Instant::now();
+        let cancelled = || started.elapsed() > Duration::from_millis(120);
+        assert!(pending.until(started + Duration::from_secs(5)).wait_unless(cancelled).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

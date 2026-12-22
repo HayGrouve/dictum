@@ -14,10 +14,11 @@ mod tests;
 mod updates;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -29,19 +30,20 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, TranslateMessage, WM_APP, WM_DESTROYCLIPBOARD,
-    WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW, HWND_MESSAGE, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, TranslateMessage, WM_APP,
+    WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_WTSSESSION_CHANGE, WNDCLASSW,
 };
 
 pub use input::wait_for_modifiers_released;
 pub use keys::hotkey_held;
 
-use super::paste::{Gate, RESTORE_MARGIN, SNAPSHOT_DELAY, SnapshotTicket, Tickets};
+use super::paste::{Gate, NotInserted, RESTORE_MARGIN, SNAPSHOT_DELAY, SnapshotTicket, Tickets};
 use crate::app::{Command, spawn};
-use crate::config::{Bindings, InsertMethod};
+use crate::config::InsertMethod;
 use crate::hotkey::Machine;
 use crate::indicator::{Caption, Meter, Phase};
+use crate::notice::Tone;
 use crate::paths::Paths;
 use crate::ui::{Cue, Status};
 
@@ -52,7 +54,7 @@ const WM_RESTART: u32 = WM_APP + 2;
 #[derive(Clone)]
 pub struct Ui {
     hwnd: usize,
-    /// The on-screen indicator window; 0 when it is turned off.
+    /// The on-screen indicator window; 0 if it could not be created.
     indicator: usize,
     shared: Arc<Shared>,
 }
@@ -60,6 +62,8 @@ pub struct Ui {
 struct Shared {
     sounds: bool,
     status: Mutex<(Status, String)>,
+    /// There is a last dictation to copy.
+    can_copy: AtomicBool,
     meter: Arc<Mutex<Meter>>,
     caption: Arc<Mutex<Caption>>,
 }
@@ -80,13 +84,10 @@ impl Ui {
         }
     }
 
-    /// The text so far, shown above the indicator while there is any.
-    pub fn set_caption(&self, text: &str) {
+    /// The text so far, shown above the indicator while there is any; or a message (with a tone).
+    pub fn set_caption(&self, text: &str, tone: Option<Tone>) {
         if self.indicator != 0 {
-            let mut caption = self.shared.caption.lock().unwrap();
-            if caption.text() != text {
-                caption.set(text, std::time::Instant::now());
-            }
+            self.shared.caption.lock().unwrap().set(text, tone, std::time::Instant::now());
         }
     }
 
@@ -106,6 +107,17 @@ impl Ui {
     /// Tells the hotkey state machine that the app ended the dictation by itself.
     pub fn reset_hotkey(&self) {
         hook::reset();
+    }
+
+    /// Turns the tray menu's "Copy last dictation" on.
+    pub fn enable_copy_last(&self) {
+        self.shared.can_copy.store(true, Ordering::SeqCst);
+        unsafe { PostMessageW(self.hwnd(), WM_STATUS, 0, 0) };
+    }
+
+    /// Whether the system keeps the hotkey from working for now (only macOS does).
+    pub fn blocked(&self) -> bool {
+        false
     }
 
     /// Quits and starts Dictum again, like tray → Restart.
@@ -157,21 +169,17 @@ pub fn single_instance() -> Option<InstanceGuard> {
 }
 
 /// Creates the hidden window that receives status updates and owns the clipboard, and the
-/// on-screen indicator if wanted. Must be called on the thread that later calls [`run`].
-pub fn create_ui(sounds: bool, show_indicator: bool) -> Result<Ui> {
+/// on-screen indicator. Must be called on the thread that later calls [`run`].
+pub fn create_ui(sounds: bool) -> Result<Ui> {
     let hwnd = create_message_window()?;
     let meter = Arc::new(Mutex::new(Meter::default()));
     let caption = Arc::new(Mutex::new(Caption::default()));
-    let indicator = if show_indicator {
-        match indicator::create(meter.clone(), caption.clone()) {
-            Ok(hwnd) => hwnd as usize,
-            Err(e) => {
-                log::warn!("{e:#}");
-                0
-            }
+    let indicator = match indicator::create(meter.clone(), caption.clone()) {
+        Ok(hwnd) => hwnd as usize,
+        Err(e) => {
+            log::warn!("{e:#}");
+            0
         }
-    } else {
-        0
     };
     Ok(Ui {
         hwnd: hwnd as usize,
@@ -179,6 +187,7 @@ pub fn create_ui(sounds: bool, show_indicator: bool) -> Result<Ui> {
         shared: Arc::new(Shared {
             sounds,
             status: Mutex::new((Status::Loading, "Dictum".into())),
+            can_copy: AtomicBool::new(false),
             meter,
             caption,
         }),
@@ -222,6 +231,7 @@ struct MainState {
     ui: Ui,
     tray: Option<TrayIcon>,
     status_item: MenuItem,
+    copy_item: MenuItem,
     icons: Vec<(Status, Icon)>,
 }
 
@@ -242,6 +252,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                         let _ = tray.set_tooltip(Some(&text));
                     }
                     main.status_item.set_text(text.trim_start_matches("Dictum: "));
+                    main.copy_item.set_enabled(main.ui.shared.can_copy.load(Ordering::SeqCst));
                 }
             });
             0
@@ -300,14 +311,12 @@ pub fn relaunch() {
 }
 
 /// Runs the main-thread event loop until the user quits. Returns `true` to restart.
-pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths) -> Result<bool> {
-    let machine = Machine::new(bindings.hotkey, bindings.hands_free, bindings.cancel)
-        .with_polish(bindings.polish)
-        .with_copy(bindings.copy_last);
+pub fn run(ui: &Ui, machine: Machine, commands: Sender<Command>, paths: &Paths) -> Result<bool> {
     let _hook = hook::start(machine, commands.clone())?;
     let _returns = session::Returns::watch(ui.hwnd());
 
     let status_item = MenuItem::new("Starting…", false, None);
+    let copy_item = MenuItem::new("Copy last dictation", false, None);
     let settings_item = MenuItem::new("Settings…", true, None);
     let log_item = MenuItem::new("Open log", true, None);
     let autostart_item = CheckMenuItem::new("Start with Windows", true, autostart::is_enabled(), None);
@@ -318,6 +327,7 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
     let menu = Menu::new();
     menu.append_items(&[
         &status_item,
+        &copy_item,
         &PredefinedMenuItem::separator(),
         &settings_item,
         &log_item,
@@ -345,7 +355,8 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
         .context("failed to create the tray icon")?;
 
     MAIN.with(|m| {
-        *m.borrow_mut() = Some(MainState { ui: ui.clone(), tray: Some(tray), status_item, icons });
+        let copy_item = copy_item.clone();
+        *m.borrow_mut() = Some(MainState { ui: ui.clone(), tray: Some(tray), status_item, copy_item, icons });
     });
     unsafe { PostMessageW(ui.hwnd(), WM_STATUS, 0, 0) };
 
@@ -371,7 +382,9 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
         while TrayIconEvent::receiver().try_recv().is_ok() {}
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             let id = event.id();
-            if id == settings_item.id() {
+            if id == copy_item.id() {
+                let _ = commands.send(Command::CopyLast);
+            } else if id == settings_item.id() {
                 settings::open(&paths.config_file);
             } else if id == log_item.id() {
                 open(&paths.log_file);
@@ -460,17 +473,52 @@ pub fn discard_clipboard_snapshot(ticket: SnapshotTicket) {
     }
 }
 
+/// The window that was in front at some moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target(usize);
+
+pub fn front_window() -> Target {
+    Target(unsafe { GetForegroundWindow() } as usize)
+}
+
+impl Target {
+    /// Whether this window is (still, or again) the one the user types into. When Windows can't
+    /// tell, it is given the benefit of the doubt.
+    pub fn is_in_front(self) -> bool {
+        // For a moment while windows are being switched, none is in front.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut now = front_window();
+        while now.0 == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            now = front_window();
+        }
+        self.0 == 0 || now.0 == 0 || now == self
+    }
+}
+
+/// Puts `text` on the clipboard for the user to paste. Like all dictated text it stays out of the
+/// clipboard history and the cloud clipboard: it is there to be pasted now, not kept.
+pub fn copy_text(ui: &Ui, text: &str) -> Result<()> {
+    let _pass = PASTE.enter();
+    clipboard::set_text(ui.hwnd(), text).map(|_| ())
+}
+
 /// Inserts `text` into the focused app. When pasting with `restore_clipboard`, this returns once
 /// the app has read the text; the previous clipboard is put back in the background right after.
-pub fn insert_text(ui: &Ui, text: &str, method: InsertMethod, restore_clipboard: bool) -> Result<()> {
+pub fn insert_text(
+    ui: &Ui,
+    text: &str,
+    method: InsertMethod,
+    restore_clipboard: bool,
+) -> Result<(), NotInserted> {
     match method {
-        InsertMethod::Type => input::type_text(text),
+        InsertMethod::Type => Ok(input::type_text(text)?),
         InsertMethod::Paste => {
             let owner = ui.hwnd();
             let pass = PASTE.enter();
             if !restore_clipboard {
                 clipboard::set_text(owner, text)?;
-                return input::paste();
+                return NotInserted::left_on_clipboard(input::paste());
             }
             let snapshot = {
                 let mut slot = SNAPSHOT.lock().unwrap();
@@ -484,7 +532,7 @@ pub fn insert_text(ui: &Ui, text: &str, method: InsertMethod, restore_clipboard:
                     Err(e) => {
                         log::warn!("could not save the clipboard, it won't be restored: {e:#}");
                         clipboard::set_text(owner, text)?;
-                        return input::paste();
+                        return NotInserted::left_on_clipboard(input::paste());
                     }
                 },
             };
@@ -495,7 +543,7 @@ pub fn insert_text(ui: &Ui, text: &str, method: InsertMethod, restore_clipboard:
                 if let Err(e) = clipboard::restore(owner, &saved) {
                     log::warn!("could not restore the clipboard: {e:#}");
                 }
-                return Err(e);
+                return Err(e.into());
             }
             // Restore as soon as the target app has read the text (or give up waiting). The app
             // is still inside its paste with the clipboard open when it asks for the data.
@@ -503,10 +551,12 @@ pub fn insert_text(ui: &Ui, text: &str, method: InsertMethod, restore_clipboard:
             if !consumed {
                 // Leave the dictated text on the clipboard (rendered concretely, not delayed) so
                 // the user can still press Ctrl+V manually instead of losing what they said.
-                if let Err(e) = clipboard::set_text(owner, text) {
+                let kept = clipboard::set_text(owner, text);
+                if let Err(e) = &kept {
                     log::warn!("could not keep unpasted text on the clipboard: {e:#}");
                 }
-                bail!("the focused app did not read the pasted text (left on clipboard)");
+                let reason = anyhow!("the focused app did not read the pasted text");
+                return Err(NotInserted { reason, on_clipboard: kept.is_ok() });
             }
             // The text is in place: restore off the caller's clock. The pass keeps the next paste
             // (and snapshot) out until that is done.

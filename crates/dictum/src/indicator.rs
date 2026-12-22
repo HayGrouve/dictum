@@ -3,7 +3,8 @@
 //!
 //! Plain dictation is red (a dot; a stop square hands-free) with white bars, and waits for its
 //! text in amber. A polished prompt is violet throughout, with a sparkle for the dot. Above the
-//! pill, a [`Caption`] shows what has been recognised so far.
+//! pill, a [`Caption`] shows what has been recognised so far. Messages (see `notice.rs`) are a
+//! bubble like the caption's, with a coloured dot, in the pill's place.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -27,6 +28,8 @@ pub enum Phase {
     HandsFree(Style),
     /// Waiting for the text (and its rewrite): a travelling wave.
     Transcribing(Style),
+    /// No dictation: the caption stands alone, as a message.
+    Notice,
 }
 
 impl Phase {
@@ -38,6 +41,11 @@ impl Phase {
         matches!(self, Self::Transcribing(_))
     }
 
+    /// A dictation is on screen (rather than nothing, or a message).
+    pub fn is_dictating(self) -> bool {
+        !matches!(self, Self::Hidden | Self::Notice)
+    }
+
     /// A small number standing for the phase (Windows sends it as a message parameter).
     pub fn code(self) -> usize {
         let (kind, style) = match self {
@@ -45,6 +53,7 @@ impl Phase {
             Self::Listening(style) => (1, style),
             Self::HandsFree(style) => (2, style),
             Self::Transcribing(style) => (3, style),
+            Self::Notice => return 8,
         };
         kind | if style == Style::Polish { 4 } else { 0 }
     }
@@ -56,6 +65,7 @@ impl Phase {
             1 | 5 => Self::Listening(style),
             2 | 6 => Self::HandsFree(style),
             3 | 7 => Self::Transcribing(style),
+            8 => Self::Notice,
             _ => Self::Hidden,
         }
     }
@@ -211,7 +221,7 @@ impl Timeline {
         if !(was.is_transcribing() && phase.is_transcribing()) {
             self.since = now;
         }
-        if !was.is_shown() {
+        if was.is_dictating() != phase.is_dictating() {
             self.shown_since = now;
         }
         self.phase = phase;
@@ -256,7 +266,7 @@ struct Look {
 impl Look {
     fn of(phase: Phase) -> Option<Self> {
         let (style, mark, live) = match phase {
-            Phase::Hidden => return None,
+            Phase::Hidden | Phase::Notice => return None,
             Phase::Listening(style) => (style, Mark::Dot, true),
             Phase::HandsFree(style) => (style, Mark::Square, true),
             Phase::Transcribing(style) => (style, Mark::Dot, false),
@@ -283,7 +293,7 @@ pub struct Renderer {
 impl Renderer {
     /// One frame as premultiplied BGRA, top-down rows (what Windows layered windows take),
     /// [`WIDTH`] x [`HEIGHT`] logical pixels: the pill at the bottom centre, with `caption` above
-    /// it while there is one. `scale` is the display scale (DPI / 96); `elapsed` (since the
+    /// it while there is one; or, for a message, `caption` in the pill's place. `scale` is the display scale (DPI / 96); `elapsed` (since the
     /// indicator was shown) and `now` drive the animations.
     pub fn render(
         &mut self,
@@ -300,12 +310,22 @@ impl Renderer {
         if !phase.is_shown() {
             return (width, height, out);
         }
+        if phase == Phase::Notice {
+            let anchor = Anchor {
+                frame: (width, height),
+                center_x: width as f32 / 2.0,
+                bottom: HEIGHT - PAD_BOTTOM,
+                scale,
+            };
+            self.captions.draw(&mut out, caption, anchor, now);
+            return (width, height, out);
+        }
         let (pill_width, pill_height, pill) = render_pill(phase, bars, elapsed, scale);
         let (left, top) = ((width - pill_width) / 2, height - pill_height);
         let anchor = Anchor {
             frame: (width, height),
             center_x: left as f32 + pill_width as f32 / 2.0,
-            pill_top: top as f32 / scale + PAD_TOP,
+            bottom: top as f32 / scale + PAD_TOP - caption::GAP,
             scale,
         };
         self.captions.draw(&mut out, caption, anchor, now);
@@ -529,8 +549,9 @@ mod preview;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notice::Tone;
 
-    const ALL: [Phase; 7] = [
+    const ALL: [Phase; 8] = [
         Phase::Hidden,
         Phase::Listening(Style::Plain),
         Phase::Listening(Style::Polish),
@@ -538,6 +559,7 @@ mod tests {
         Phase::HandsFree(Style::Polish),
         Phase::Transcribing(Style::Plain),
         Phase::Transcribing(Style::Polish),
+        Phase::Notice,
     ];
     const SHOWN: [(PhaseOf, &str); 3] =
         [(Phase::Listening, "listening"), (Phase::HandsFree, "hands-free"), (Phase::Transcribing, "waiting")];
@@ -658,9 +680,11 @@ mod tests {
 
     #[test]
     fn phases_look_different() {
+        // A whole frame with a caption, which is all there is to a message.
+        let frames = ALL.map(|phase| captioned_in(phase, "Ready", None, 1.0));
         for (i, a) in ALL.iter().enumerate() {
-            for b in &ALL[i + 1..] {
-                assert_ne!(frame(*a).2, frame(*b).2, "{a:?} vs {b:?}");
+            for (j, b) in ALL.iter().enumerate().skip(i + 1) {
+                assert_ne!(frames[i].2, frames[j].2, "{a:?} vs {b:?}");
             }
         }
         assert!(frame(Phase::Hidden).2.iter().all(|&c| c == 0), "hidden draws nothing");
@@ -700,18 +724,15 @@ mod tests {
 
     /// The frame with `text` as its caption, shown long enough to have faded in.
     fn captioned(text: &str, scale: f32) -> Frame {
+        captioned_in(Phase::Listening(Style::Plain), text, None, scale)
+    }
+
+    fn captioned_in(phase: Phase, text: &str, tone: Option<Tone>, scale: f32) -> Frame {
         let start = Instant::now();
         let mut caption = Caption::default();
-        caption.set(text, start);
+        caption.set(text, tone, start);
         let now = start + Duration::from_secs(1);
-        Renderer::default().render(
-            Phase::Listening(Style::Plain),
-            &[0.3; BARS],
-            ELAPSED,
-            scale,
-            &caption,
-            now,
-        )
+        Renderer::default().render(phase, &[0.3; BARS], ELAPSED, scale, &caption, now)
     }
 
     const ELAPSED: Duration = Duration::from_millis(500);
@@ -777,6 +798,35 @@ mod tests {
     }
 
     #[test]
+    fn a_message_is_a_bubble_in_the_pills_place() {
+        let rows = |frame: &Frame| {
+            let drawn = |&y: &u32| (0..frame.0).any(|x| alpha_at(frame, x, y) == 255);
+            let all: Vec<u32> = (0..frame.1).filter(drawn).collect();
+            (all[0], all[all.len() - 1])
+        };
+        for scale in [1.0, 1.5, 2.0] {
+            let message = |text: &str| captioned_in(Phase::Notice, text, Some(Tone::Problem), scale);
+            let short = message("Ready. Hold Ctrl+Win and speak.");
+            let pill = captioned("", scale);
+            assert_eq!((short.0, short.1), (pill.0, pill.1), "the frame has the same size");
+            assert!(rows(&short).1.abs_diff(rows(&pill).1) <= 1, "its bottom is where the pill's is");
+
+            // A long one gets more lines, from the first word on, and stays inside the frame.
+            let long = message(&"Много дълго съобщение за проблем с микрофона. ".repeat(20));
+            assert!(rows(&long).0 > 0 && rows(&long).0 < rows(&short).0, "taller");
+            let edge = |frame: &Frame| {
+                (0..frame.1).any(|y| alpha_at(frame, 0, y) > 60 || alpha_at(frame, frame.0 - 1, y) > 60)
+            };
+            assert!(!edge(&long));
+
+            // A warning about the recording is told from its words by the dot.
+            let recording = |tone| captioned_in(Phase::Listening(Style::Plain), "No sound", tone, scale).2;
+            assert_ne!(recording(None), recording(Some(Tone::Problem)));
+            assert_ne!(recording(Some(Tone::Info)), recording(Some(Tone::Problem)));
+        }
+    }
+
+    #[test]
     fn new_words_and_the_bubble_fade_in() {
         let start = Instant::now();
         let at = |caption: &Caption, ms| {
@@ -795,10 +845,10 @@ mod tests {
         let text = |frame: &Frame| frame.2.chunks(4).filter(|p| p[2] > 200 && p[3] == 255).count();
 
         let mut caption = Caption::default();
-        caption.set("hello", start);
+        caption.set("hello", None, start);
         assert!(opacity(&at(&caption, 50)) < opacity(&at(&caption, 1000)), "the bubble fades in");
         let before = text(&at(&caption, 1000));
-        caption.set("hello world", start + Duration::from_millis(1000));
+        caption.set("hello world", None, start + Duration::from_millis(1000));
         let (fresh, settled) = (text(&at(&caption, 1000)), text(&at(&caption, 2000)));
         assert!(fresh < settled, "the new word fades in: {fresh} {settled}");
         assert!(fresh + 5 >= before, "the old one stays: {before} {fresh}");
@@ -833,6 +883,9 @@ mod tests {
         assert_eq!(timeline.drawn(at(1500)), Phase::Hidden);
         timeline.set(Phase::HandsFree(Style::Plain), false, at(2000));
         assert_eq!(timeline.shown_for(at(2000)), Duration::ZERO, "restarts when shown again");
+        timeline.set(Phase::Notice, false, at(2500));
+        timeline.set(Phase::Listening(Style::Plain), false, at(3000));
+        assert_eq!(timeline.shown_for(at(3000)), Duration::ZERO, "a message isn't a dictation");
     }
 
     #[test]

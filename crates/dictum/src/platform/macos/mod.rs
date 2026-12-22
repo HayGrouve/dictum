@@ -5,6 +5,7 @@
 
 mod autostart;
 mod clipboard;
+mod focus;
 mod indicator;
 mod input;
 mod keys;
@@ -16,10 +17,11 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use crossbeam_channel::Sender;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -32,14 +34,16 @@ use objc2_foundation::{NSData, NSPoint, NSString};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+pub use focus::{Target, front_window};
 pub use input::wait_for_modifiers_released;
 pub use keys::hotkey_held;
 
-use super::paste::{Gate, RESTORE_MARGIN, SNAPSHOT_DELAY, SnapshotTicket, Tickets};
+use super::paste::{Gate, NotInserted, RESTORE_MARGIN, SNAPSHOT_DELAY, SnapshotTicket, Tickets};
 use crate::app::{Command, spawn};
-use crate::config::{Bindings, InsertMethod};
+use crate::config::InsertMethod;
 use crate::hotkey::Machine;
 use crate::indicator::{Caption, Meter, Phase};
+use crate::notice::Tone;
 use crate::paths::Paths;
 use crate::ui::{Cue, Status};
 
@@ -51,7 +55,10 @@ pub struct Ui {
 
 struct Shared {
     sounds: bool,
+    /// The on-screen indicator could be created.
     indicator: bool,
+    /// There is a last dictation to copy.
+    can_copy: AtomicBool,
     status: Mutex<(Status, String)>,
     /// Why Dictum can't work right now (missing permission); overrides the status.
     blocked: Mutex<Option<String>>,
@@ -88,13 +95,10 @@ impl Ui {
         });
     }
 
-    /// The text so far, shown above the indicator while there is any.
-    pub fn set_caption(&self, text: &str) {
+    /// The text so far, shown above the indicator while there is any; or a message (with a tone).
+    pub fn set_caption(&self, text: &str, tone: Option<Tone>) {
         if self.shared.indicator {
-            let mut caption = self.shared.caption.lock().unwrap();
-            if caption.text() != text {
-                caption.set(text, std::time::Instant::now());
-            }
+            self.shared.caption.lock().unwrap().set(text, tone, std::time::Instant::now());
         }
     }
 
@@ -119,6 +123,17 @@ impl Ui {
     /// Quits and starts Dictum again, like menu → Restart.
     pub fn request_restart(&self) {
         main_async(|| quit(true));
+    }
+
+    /// Turns the menu's "Copy last dictation" on.
+    pub fn enable_copy_last(&self) {
+        self.shared.can_copy.store(true, Ordering::SeqCst);
+        main_async(refresh_tray);
+    }
+
+    /// Whether macOS keeps the hotkey from working for now (a permission is missing).
+    pub fn blocked(&self) -> bool {
+        self.shared.blocked.lock().unwrap().is_some()
     }
 
     fn set_blocked(&self, reason: Option<String>) {
@@ -193,26 +208,21 @@ fn alert(mtm: MainThreadMarker, message: &str, style: NSAlertStyle, buttons: &[&
     alert.runModal() == NSAlertFirstButtonReturn
 }
 
-/// Sets up the app (menu bar only, no Dock icon) and the on-screen indicator if wanted. Must be
-/// called on the main thread, which later calls [`run`].
-pub fn create_ui(sounds: bool, show_indicator: bool) -> Result<Ui> {
+/// Sets up the app (menu bar only, no Dock icon) and the on-screen indicator. Must be called on
+/// the main thread, which later calls [`run`].
+pub fn create_ui(sounds: bool) -> Result<Ui> {
     let mtm = MainThreadMarker::new().context("the UI must be created on the main thread")?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let meter = Arc::new(Mutex::new(Meter::default()));
     let caption = Arc::new(Mutex::new(Caption::default()));
-    let indicator = show_indicator
-        && match indicator::create(mtm, meter.clone(), caption.clone()) {
-            Ok(()) => true,
-            Err(e) => {
-                log::warn!("{e:#}");
-                false
-            }
-        };
+    let indicator =
+        indicator::create(mtm, meter.clone(), caption.clone()).inspect_err(|e| log::warn!("{e:#}")).is_ok();
     Ok(Ui {
         shared: Arc::new(Shared {
             sounds,
             indicator,
+            can_copy: AtomicBool::new(false),
             status: Mutex::new((Status::Loading, "Dictum".into())),
             blocked: Mutex::new(None),
             meter,
@@ -230,6 +240,7 @@ struct MainState {
     tray: TrayIcon,
     icons: Vec<(Status, Icon)>,
     status_item: MenuItem,
+    copy_item: MenuItem,
     settings_item: MenuItem,
     log_item: MenuItem,
     autostart_item: CheckMenuItem,
@@ -258,6 +269,7 @@ fn refresh_tray() {
         }
         let _ = main.tray.set_tooltip(Some(&text));
         main.status_item.set_text(text.trim_start_matches("Dictum: "));
+        main.copy_item.set_enabled(main.ui.shared.can_copy.load(Ordering::SeqCst));
     });
 }
 
@@ -276,7 +288,10 @@ fn on_menu(id: &MenuId) {
     let action = MAIN.with(|m| {
         let m = m.borrow();
         let main = m.as_ref()?;
-        Some(if id == main.settings_item.id() {
+        Some(if id == main.copy_item.id() {
+            let _ = main.commands.send(Command::CopyLast);
+            None
+        } else if id == main.settings_item.id() {
             settings::open(&main.config_file);
             None
         } else if id == main.log_item.id() {
@@ -378,17 +393,12 @@ fn edit_menu() -> tray_icon::menu::Result<Menu> {
 }
 
 /// Runs the main-thread event loop until the user quits. Returns `true` to restart.
-pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths) -> Result<bool> {
+pub fn run(ui: &Ui, machine: Machine, commands: Sender<Command>, paths: &Paths) -> Result<bool> {
     let mtm = MainThreadMarker::new().context("the event loop must run on the main thread")?;
-    tap::start(
-        Machine::new(bindings.hotkey, bindings.hands_free, bindings.cancel)
-            .with_polish(bindings.polish)
-            .with_copy(bindings.copy_last),
-        commands.clone(),
-        ui.clone(),
-    );
+    tap::start(machine, commands.clone(), ui.clone());
 
     let status_item = MenuItem::new("Starting…", false, None);
+    let copy_item = MenuItem::new("Copy last dictation", false, None);
     let settings_item = MenuItem::new("Settings…", true, None);
     let log_item = MenuItem::new("Open log", true, None);
     let autostart_item = CheckMenuItem::new("Start at login", true, autostart::is_enabled(), None);
@@ -399,6 +409,7 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
     let menu = Menu::new();
     menu.append_items(&[
         &status_item,
+        &copy_item,
         &PredefinedMenuItem::separator(),
         &settings_item,
         &log_item,
@@ -437,6 +448,7 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
             tray,
             icons,
             status_item,
+            copy_item,
             settings_item,
             log_item,
             autostart_item,
@@ -491,16 +503,28 @@ pub fn discard_clipboard_snapshot(ticket: SnapshotTicket) {
     }
 }
 
+/// Puts `text` on the pasteboard for the user to paste. Like all dictated text it is marked for
+/// clipboard managers to skip: it is there to be pasted now, not kept.
+pub fn copy_text(_ui: &Ui, text: &str) -> Result<()> {
+    let _pass = PASTE.enter();
+    on_main(|| clipboard::set_text(text))
+}
+
 /// Inserts `text` into the focused app. When pasting with `restore_clipboard`, this returns once
 /// the app has read the text; the previous pasteboard is put back in the background right after.
-pub fn insert_text(_ui: &Ui, text: &str, method: InsertMethod, restore_clipboard: bool) -> Result<()> {
+pub fn insert_text(
+    _ui: &Ui,
+    text: &str,
+    method: InsertMethod,
+    restore_clipboard: bool,
+) -> Result<(), NotInserted> {
     match method {
-        InsertMethod::Type => input::type_text(text),
+        InsertMethod::Type => Ok(input::type_text(text)?),
         InsertMethod::Paste => {
             let pass = PASTE.enter();
             if !restore_clipboard {
                 on_main(|| clipboard::set_text(text))?;
-                return input::paste();
+                return NotInserted::left_on_clipboard(input::paste());
             }
             SNAPSHOTS.revoke();
             on_main(|| clipboard::save_and_offer(text))?;
@@ -510,17 +534,19 @@ pub fn insert_text(_ui: &Ui, text: &str, method: InsertMethod, restore_clipboard
                 if let Err(e) = on_main(clipboard::restore) {
                     log::warn!("could not restore the clipboard: {e:#}");
                 }
-                return Err(e);
+                return Err(e.into());
             }
             // Restore as soon as the target app has read the text (or give up waiting).
             let consumed = clipboard::wait_consumed(Duration::from_millis(1500));
             if !consumed {
                 // Leave the dictated text on the pasteboard (rendered concretely, not delayed) so
                 // the user can still press Cmd+V manually instead of losing what they said.
-                if let Err(e) = on_main(|| clipboard::set_text(text)) {
+                let kept = on_main(|| clipboard::set_text(text));
+                if let Err(e) = &kept {
                     log::warn!("could not keep unpasted text on the pasteboard: {e:#}");
                 }
-                anyhow::bail!("the focused app did not read the pasted text (left on clipboard)");
+                let reason = anyhow!("the focused app did not read the pasted text");
+                return Err(NotInserted { reason, on_clipboard: kept.is_ok() });
             }
             // The text is in place: restore off the caller's clock. The pass keeps the next paste
             // (and snapshot) out until that is done.
