@@ -207,7 +207,8 @@ jobs:
     name: macOS build + tests (real model)
     needs: plan
     if: needs.plan.outputs.full == 'true'
-    runs-on: macos-latest
+    # Not macos-latest (macOS 26): its queue often gives up before a machine is free.
+    runs-on: macos-15
     timeout-minutes: 60
     permissions:
       contents: read
@@ -302,7 +303,7 @@ jobs:
     name: Sign the macOS app
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: gate
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 15
     environment: release
     permissions: {}
