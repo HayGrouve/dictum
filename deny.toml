@@ -1,0 +1,15 @@
+# Dependency audit in CI: `cargo deny check advisories` (https://embarkstudios.github.io/cargo-deny).
+# Only the platforms Dictum is built for, so advisories for others don't count.
+[graph]
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+
+[advisories]
+version = 2
+# A yanked version still builds; it is worth a look, not a red build.
+yanked = "warn"
+# Unmaintained crates count only when Dictum itself depends on them.
+unmaintained = "workspace"
+# Advisories that were checked and don't apply. Update the crate instead whenever a compatible
+# fix exists. Every entry needs its reason, for example:
+#   { id = "RUSTSEC-0000-0000", reason = "only affects the encoder; Dictum only decodes" },
+ignore = []

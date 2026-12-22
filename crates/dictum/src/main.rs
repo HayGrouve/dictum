@@ -9,15 +9,19 @@
 
 mod activity;
 mod config;
+mod flight;
 mod hotkey;
 mod icons;
 mod indicator;
+mod mic;
+mod notice;
 mod pipeline;
 mod polish;
 mod settings;
 mod sounds;
 mod ui;
 mod update;
+mod watch;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod app;

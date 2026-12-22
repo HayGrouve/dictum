@@ -18,8 +18,8 @@ crates/
 | `speculation.rs` | `Speculator`: from the segmenter's events, which speculative transcriptions to run, which to keep whatever comes next, and the final segments at the release. Shared by `pipeline.rs` and the latency test, which replays it on a virtual clock against a baseline config. |
 | `resample.rs` | Streaming Kaiser-windowed sinc resampler (polyphase table, exact integer positions) from the device rate to 16 kHz. |
 | `vocab.rs` | SentencePiece detokenisation. |
-| `text.rs` | Deterministic clean-up: filler removal, voice commands, vocabulary spelling (terms written as listed, split/joined words and one-letter misses in long terms corrected), personal dictionary. `join_segments` drops the period the model puts at the end of a segment when the next one continues the sentence: a comma before "and"/"or" (what the model writes there in the uncut fixtures), nothing before "of", "to", "with", "which"… — unless the period belongs to an abbreviation, an initial or an ellipsis. It runs whatever the language, with these English word lists, so another language's word spelled the same (Polish "to", say) gets the same treatment. No LLM — microseconds, no network. |
-| `model.rs` | Pinned model manifest (sizes + SHA-256) and a resumable, verifying downloader. |
+| `text.rs` | Deterministic clean-up: filler removal and voice commands (English and Bulgarian; only sounds that are nothing else count as fillers, so not "mm" or "мм", which are millimetres), vocabulary spelling (terms written as listed, split/joined words and one-letter misses in long terms corrected), personal dictionary. `join_segments` drops the period the model puts at the end of a segment when the next one continues the sentence: a comma before "and"/"or" (what the model writes there in the uncut fixtures), nothing before "of", "to", "with", "which"… — unless the period belongs to an abbreviation, an initial or an ellipsis. It runs whatever the language, with these English word lists, so another language's word spelled the same (Polish "to", say) gets the same treatment. No LLM — microseconds, no network. |
+| `model.rs` | Pinned model manifest (sizes + SHA-256) and a resumable, verifying downloader. A partial file that already has its full size is judged by its hash, without a request (the server would answer 416). Also the HTTP agent the whole app uses: 20 s to connect, and a connection on which nothing moves for 30 s fails. ureq only limits whole phases, which would cut off a slow download, so a small `Transport` wrapper (`IdleLimit`) does this; there is no limit on the total time. A failed download carries a `DownloadProblem`, the cause in words for the user. The files come from Hugging Face; if that fails for any reason but the disk or a cancel, the default model's come from an unmodified copy in this repository's release `models-parakeet-tdt-0.6b-v3`, checked the same way and continuing the same partial file. That is a prerelease whose tag is no version, so `releases/latest` never returns it, and `update.rs` would refuse it. |
 
 Why Parakeet TDT on ONNX Runtime: best accuracy/speed trade-off for local dictation on CPUs
 (lower WER than Whisper large-v3 on the Open ASR leaderboard at a fraction of the compute), TDT
@@ -30,13 +30,24 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
 
 ```
  keyboard hook ──Command──► controller ──Job──► worker ──Done──► output
- (main thread)              mic → resample      Parakeet         wait for modifiers up,
+ (its own thread)           mic → resample      Parakeet         wait for modifiers up,
  hotkey::Machine            → VAD/segmenter     reuse/cancel     paste or type,
                                                 speculation      restore clipboard
 ```
 
 - **`hotkey.rs`** — platform-independent state machine: hold-to-talk, hands-free lock, cancel,
   "this was another shortcut" (another key within 300 ms → abort), resync after missed key-ups.
+  `Hotkey::refusal` says why a hotkey shouldn't be used, per system, and whether it fires all the
+  same. Settings refuses to pick such a one, but not to save other changes while the file has it.
+  `Config::bindings` never fails: a file that has a hotkey that fires, if badly, keeps it (only the
+  log and the settings window's "Controls" say what is wrong); for one that can't, the default
+  takes over, with the reason on screen and in the tray.
+- **`flight.rs`** — which stopped dictations Esc can still cancel. The hook must decide at once
+  whether an Esc is ours (then the app doesn't see it) and may not wait for a lock, so this is two
+  counters: the newest session stopped, and the latest one decided. A dictation is decided by
+  whoever comes first, `cancel` (hook) or `land` (output, right before inserting), so an Esc either
+  stops the text or reaches the app, never both. The worker skips cancelled jobs and a wait for
+  the polished text ends early.
 - **`pipeline.rs`** — `Dictation` (controller side) and `Worker` (engine side), applying the
   engine's `Speculator` steps. Speculation protocol: every pause sends `Speculate{generation}`;
   any later job that makes it useless bumps the generation (`SpecControl::supersede`), which
@@ -67,11 +78,29 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   earlier speculation doesn't mean more API calls) and `Finish` reuses it when nothing more was
   said. The output thread waits until `timeout_ms` after the release, then falls back to the
   plain text. `hotkey::Machine` tracks which hotkey started a dictation (`Style`); a longer
-  hotkey completed within 300 ms switches a fresh dictation to it. Once a polished dictation
-  has lasted 350 ms (so it isn't another shortcut), `Polisher::warm` opens the connection with
-  a free `GET /v1/models`, at most every 10 s, so the first rewrite skips DNS, TCP and TLS.
+  hotkey completed within 300 ms switches a fresh dictation to it. In doubt it is a plain one, as
+  that must never reach the API by mistake: completing the plain hotkey while the polish one's keys
+  are held (`ctrl+win`, then Shift for `ctrl+shift+win`; `right_ctrl`, then Win for `ctrl+win`)
+  makes it plain at any time. `set_style` tells the worker at once, past the jobs in its queue, and
+  drops a rewrite under way. A press that matches both hotkeys means the narrower one (`right_ctrl`
+  rather than `ctrl`), or the plain one if neither is. `Config::bindings` turns polishing off only if
+  exactly the same presses match both. While the hotkey is held, nothing goes to the API for the
+  first 350 ms (`SETTLED`), as it may still become another one; then `Polisher::warm` opens the
+  connection with a free `GET /v1/models`, at most every 10 s, so the first rewrite skips DNS, TCP
+  and TLS.
 - **`audio.rs`** — cpal input stream opened once, then paused/resumed per dictation; follows
-  default-device changes; mono mixdown in the callback.
+  default-device changes; mono mixdown in the callback. Which device that is, `mic.rs` decides,
+  apart from cpal so it is tested everywhere: between dictations `recover` reopens a microphone that
+  failed, and returns to the preferred one when the default stands in for it. A stream that works is
+  only closed once its replacement is open; a device that is listed but doesn't open
+  is tried again after 10 s, one that opens but sends nothing after a minute (the default serves
+  meanwhile; it is given up after one recording of a second or two shorter ones in a row without a
+  single chunk, silence being audio too), then ever more rarely; pressing the hotkey tries whatever is left.
+- **`watch.rs`** — judges one recording's audio: no audio for 2 s (5 s before the first, for slow
+  Bluetooth headsets; 300 ms after an error from the system, as not every error is fatal) means the
+  device is gone, and nothing above -70 dBFS for the first 3 s that it is muted. Losing the device
+  ends a hands-free recording; while the hotkey is held, a warning shows and the release works as
+  always. Either way the audio so far is transcribed.
 - **`activity.rs`** — what the tray (icon, tooltip) and the indicator show, from what the app is
   doing (`Activity`: loading, error, the recording and the queue of dictations whose text isn't
   in yet, each with the style its text will really get (`shown`: plain if the polisher is
@@ -80,9 +109,17 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   the latest preview of each dictation still recording or pending, by session, and the caption
   is the one of the dictation the indicator shows, so a late result of an earlier dictation never
   shows over the current recording.
-  `app.rs`'s `Board` keeps one and shows it.
+  `app.rs`'s `Board` keeps one and shows it. Errors are kept by kind (`Problem`: model, microphone,
+  settings, polish), and only what resolves a kind clears it, so a dictation that works doesn't
+  hide a settings mistake. A message (`notice.rs` has the texts) waits until no dictation is on
+  screen, then stays for a few seconds. Messages show in the caption's place, marked with a blue or
+  amber dot so they can't be taken for recognised words, and also with `indicator = false`: they
+  are rare, and the first start or a lost text would otherwise pass in silence.
 - **`app.rs`** — thread wiring, model download/load, status board → tray, safety nets (missed
-  key-up watchdog, max recording length, accidental taps < 250 ms). The controller asks the
+  key-up watchdog, max recording length, accidental taps < 250 ms). `Output` keeps the last text in
+  memory before it tries to insert it, for *Copy last dictation*. For a polished prompt it compares
+  the window in front (on macOS the app and its focused window) with the one at the release, and
+  doesn't insert into another. The controller asks the
   platform for a clipboard snapshot when a dictation that pastes (with `restore_clipboard`)
   starts, and drops it if the dictation is cancelled or recognises nothing; the snapshot's
   ticket ties that to the dictation, so a later one keeps its own.
@@ -101,6 +138,10 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   edited (`Control`), labels, choices, reading the config into the window and back (`Form`),
   validation, enable rules, the controls help and saving. Platform differences (hotkey presets,
   "Start with Windows" / "Start at login") are data here. Each platform draws its window from it.
+- **`config.rs`** — the settings file. A mistake in it is reported by line and setting name, never
+  by quoting it or the parser's message, as the line may hold the API key; `PolishConfig`'s `Debug`
+  leaves the key out too. Saving writes a new file (0600 on Unix, or the old file's permissions)
+  and swaps it in: `rename`, or `ReplaceFileW` on Windows, which keeps the access rights.
 - **`update.rs`** — on-demand updates from GitHub Releases (`releases/latest`): this platform's
   asset is checked against GitHub's SHA-256 `digest`, unpacked in memory, written next to what it
   replaces as `*.dictum-new`, then swapped in by renaming with the old copy kept as
@@ -109,7 +150,13 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   (allowed while it runs). The dialog texts live here too; `platform/*/updates.rs` shows them,
   installs and restarts.
 - **`platform/windows/`** — `WH_KEYBOARD_LL` hook (ignores our own injected input via a
-  `dwExtraInfo` marker; injects an unassigned key so Win/Alt hotkeys don't open the Start menu),
+  `dwExtraInfo` marker; injects an unassigned key so Win/Alt hotkeys don't open the Start menu)
+  on a thread of its own with nothing but a message loop: Windows holds back every key press until
+  the hook answers, and drops a slow hook without a word, so drawing or a menu on the main thread
+  must not be in its way. It takes requests (reset, reinstall, quit) as thread messages. As hooks
+  also get lost around sleep and the lock screen, `session.rs` has it renewed after a resume, an
+  unlock or a reconnect: the new hook goes in before the old one comes out, and the state machine
+  drops keys that are no longer down. It also has
   `SendInput` paste/typing, clipboard save/restore of every HGLOBAL format (8-bit text that
   Windows synthesises from Unicode text is left to Windows) plus
   `ExcludeClipboardContentFromMonitorProcessing` / `CanIncludeInClipboardHistory=0`. The text is
@@ -166,3 +213,18 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
 
   Permissions are tied to the signature, so `scripts/macos-bundle.sh` signs with one stable
   self-signed identity ("Dictum Signing"); CI signs releases with the same one.
+
+## CI (`.github/workflows/ci.yml`)
+
+| Job | What it proves |
+| --- | --- |
+| Decide what to run | The tag matches `Cargo.toml`. On a push to `main`, whether a pull request already passed with exactly these files (same Git tree, workflow included): then the three platform jobs are skipped. |
+| Format + clippy | For all three targets, from Linux. |
+| Model downloads resolve | Every model file can be downloaded: its URLs answer with the expected size (and Hugging Face's with the expected hash for the big files). A dead URL is a warning while the file's other one works, else a failure. The other jobs have the model cached, so they wouldn't notice. |
+| Dependency audit | `cargo deny check advisories`; exceptions, with reasons, go in `deny.toml`. |
+| Windows, macOS, Linux | Tests with the real model, and the packages. The latency test, which takes minutes, runs on Linux only. |
+| All checks passed | All of the above: the one check to require. |
+| Sign the macOS app, Publish release | Tags only. The signing job alone gets the key, and it runs no project code: it signs the app the macOS job built and tested. |
+
+Actions are pinned to commits and every job's token has only the rights it needs. A weekly run on
+`main` finds dead links and new advisories, and keeps the caches pull requests start from.

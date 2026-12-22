@@ -90,7 +90,8 @@ pub fn set_phase(phase: Phase, fresh_wait: bool) {
         let mut i = i.borrow_mut();
         let ind = i.as_mut()?;
         let was = ind.timeline.set(phase, fresh_wait, Instant::now())?;
-        if was == Phase::Hidden {
+        if !was.is_dictating() {
+            // Shown anew, or after a message: the user may be on another screen by now.
             ind.meter.lock().unwrap().reset();
             ind.scale = place(&ind.panel);
         }

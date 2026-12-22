@@ -10,7 +10,8 @@
 //! (listening, hands-free, waiting) and columns (plain 1x, polish 1x, plain 2x, polish 2x); below
 //! them the tray icons in the order of `Status::ALL`, each at 16, 20, 24 and 32 px.
 //! `captions.png` shows whole frames with captions (short, two lines, cut, Cyrillic; while
-//! listening and while waiting) on the same backgrounds, at 1x and 2x.
+//! listening and while waiting) on the same backgrounds, at 1x and 2x; `messages@….png` does the
+//! same for the messages, among them long ones and Cyrillic device names.
 //!
 //! `cargo test -p dictum --release render_time -- --ignored --nocapture` times a frame.
 
@@ -24,6 +25,7 @@ use super::{
 };
 use crate::hotkey::Style;
 use crate::icons;
+use crate::notice::{self, CopyHint, Notice, Tone};
 use crate::ui::Status;
 
 /// Bars as they might look mid-sentence (oldest first).
@@ -53,6 +55,56 @@ const CAPTIONS: [(&str, &str); 4] = [
     ),
     ("cyrillic", "Здравейте, това е тест на диктовката на български език."),
 ];
+
+/// Every kind of message, as the app words them.
+fn messages() -> Vec<(&'static str, Tone, String)> {
+    let tray = CopyHint::default();
+    let hotkey = CopyHint { hotkey: Some("Ctrl+Alt+C".into()) };
+    let notice = |name, Notice { text, tone, .. }| (name, tone, text);
+    vec![
+        ("download", Tone::Info, "Downloading the speech model: 42% of 725 MB".into()),
+        ("loading", Tone::Info, "Loading the speech model…".into()),
+        notice("ready", notice::ready("Ctrl+Win")),
+        notice(
+            "model-failed",
+            notice::model_failed(
+                "could not download the speech model: the server can't be reached; check your internet \
+                 connection. Trying again in 15 s",
+            ),
+        ),
+        notice(
+            "model-failed-disk",
+            notice::model_failed(
+                "could not download the speech model: the disk is full. Trying again in 60 s",
+            ),
+        ),
+        notice("no-microphone", notice::no_microphone("no microphone found")),
+        ("silent", Tone::Problem, notice::silent("Microphone (Blue Yeti)")),
+        ("silent-cyrillic", Tone::Problem, notice::silent("Микрофон (Слушалки Jabra Evolve2 65)")),
+        ("no-audio", Tone::Problem, notice::no_audio("Микрофон (Слушалки Jabra Evolve2 65)")),
+        notice("had-no-audio", notice::had_no_audio("Микрофон (Слушалки Jabra Evolve2 65)")),
+        ("microphone-lost", Tone::Problem, notice::microphone_lost()),
+        notice("not-inserted", notice::not_inserted(false, &tray)),
+        notice("not-inserted-hotkey", notice::not_inserted(false, &hotkey)),
+        notice("on-clipboard", notice::not_inserted(true, &tray)),
+        notice("other-window", notice::other_window(&tray)),
+        notice("copied", notice::copied()),
+        notice(
+            "settings",
+            notice::settings(
+                "Fn can't be the hotkey: the keyboard handles Fn itself, so Windows never sees it. \
+                 Using Ctrl+Win instead.",
+            ),
+        ),
+        (
+            "too-long",
+            Tone::Problem,
+            "Много дълго съобщение, каквото никога не бива да се показва, но ако все пак се случи, \
+             трябва да се отреже спретнато в края. "
+                .repeat(4),
+        ),
+    ]
+}
 
 #[test]
 #[ignore = "writes PNG files to $DICTUM_PREVIEW_DIR"]
@@ -86,9 +138,25 @@ fn write_previews() {
     write_png(&dir.join("captions.png"), captions.width, captions.height, &captions.pixels);
     for (name, text) in CAPTIONS {
         for scale in SCALES {
-            let (w, h, bgra) = captioned(Phase::Listening(Style::Plain), text, scale);
+            let (w, h, bgra) = captioned(Phase::Listening(Style::Plain), text, None, scale);
             write_png(&dir.join(format!("caption-{name}@{scale}x.png")), w, h, &unpremultiply(&bgra));
         }
+    }
+
+    let frames = |scale: f32| {
+        messages().into_iter().map(move |(_, tone, text)| captioned(Phase::Notice, &text, Some(tone), scale))
+    };
+    for scale in SCALES {
+        let sheet = sheet_of(&frames(scale).collect::<Vec<_>>());
+        write_png(&dir.join(format!("messages@{scale}x.png")), sheet.width, sheet.height, &sheet.pixels);
+        for ((name, ..), (w, h, bgra)) in messages().into_iter().zip(frames(scale)) {
+            write_png(&dir.join(format!("message-{name}@{scale}x.png")), w, h, &unpremultiply(&bgra));
+        }
+    }
+    let warning = notice::silent("Микрофон (Слушалки Jabra Evolve2 65)");
+    for scale in SCALES {
+        let (w, h, bgra) = captioned(Phase::HandsFree(Style::Plain), &warning, Some(Tone::Problem), scale);
+        write_png(&dir.join(format!("recording-silent@{scale}x.png")), w, h, &unpremultiply(&bgra));
     }
 
     let sheet = contact_sheet();
@@ -104,7 +172,7 @@ fn render_time() {
             // A whole frame with a two-line caption, as while dictating.
             let start = Instant::now();
             let mut caption = Caption::default();
-            caption.set(CAPTIONS[1].1, start);
+            caption.set(CAPTIONS[1].1, None, start);
             let mut renderer = Renderer::default();
             let runs = 1000;
             let started = Instant::now();
@@ -129,26 +197,31 @@ fn render_time() {
 }
 
 /// A whole frame with `text` as its caption, faded in.
-fn captioned(phase: Phase, text: &str, scale: f32) -> (u32, u32, Vec<u8>) {
+fn captioned(phase: Phase, text: &str, tone: Option<Tone>, scale: f32) -> (u32, u32, Vec<u8>) {
     let start = Instant::now();
     let mut caption = Caption::default();
-    caption.set(text, start);
+    caption.set(text, tone, start);
     Renderer::default().render(phase, &SPEECH, ELAPSED, scale, &caption, start + Duration::from_secs(1))
 }
 
 /// Each caption while listening (plain) and while waiting (polish), at 1x then 2x, on each
 /// background; not enlarged, so 2x shows what a high-DPI screen does.
 fn caption_sheet() -> Canvas {
-    const MARGIN: u32 = 8;
     let frames: Vec<_> = SCALES
         .into_iter()
         .flat_map(|scale| {
             CAPTIONS.into_iter().flat_map(move |(_, text)| {
                 [Phase::Listening(Style::Plain), Phase::Transcribing(Style::Polish)]
-                    .map(|phase| captioned(phase, text, scale))
+                    .map(|phase| captioned(phase, text, None, scale))
             })
         })
         .collect();
+    sheet_of(&frames)
+}
+
+/// The frames below each other, on each background.
+fn sheet_of(frames: &[(u32, u32, Vec<u8>)]) -> Canvas {
+    const MARGIN: u32 = 8;
     let width = 2 * MARGIN + frames.iter().map(|f| f.0).max().unwrap();
     let band = MARGIN + frames.iter().map(|f| f.1 + MARGIN).sum::<u32>();
     let mut sheet = Canvas::new(width, band * BACKGROUNDS.len() as u32);
@@ -156,7 +229,7 @@ fn caption_sheet() -> Canvas {
         let mut y = i as u32 * band;
         sheet.fill((0, y), (width, band), background);
         y += MARGIN;
-        for (w, h, bgra) in &frames {
+        for (w, h, bgra) in frames {
             let rgba: Vec<u8> = bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
             sheet.draw((MARGIN, y), (*w, *h), &rgba, true);
             y += h + MARGIN;

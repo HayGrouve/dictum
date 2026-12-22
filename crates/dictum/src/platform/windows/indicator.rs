@@ -33,7 +33,7 @@ const TIMER: usize = 1;
 const MARGIN: f32 = 20.0;
 
 /// Reusable 32-bit premultiplied BGRA surface for `UpdateLayeredWindow`, avoiding 30 GDI
-/// allocations per second on the main (keyboard hook) thread.
+/// allocations per second on the main thread.
 struct Surface {
     dc: HDC,
     bitmap: HBITMAP,
@@ -164,7 +164,8 @@ fn set_phase(phase: Phase, fresh_wait: bool) {
         let mut i = i.borrow_mut();
         let ind = i.as_mut()?;
         let was = ind.timeline.set(phase, fresh_wait, Instant::now())?;
-        if was == Phase::Hidden {
+        if !was.is_dictating() {
+            // Shown anew, or after a message: the user may be on another screen by now.
             ind.meter.lock().unwrap().reset();
             (ind.anchor, ind.scale) = placement();
         }

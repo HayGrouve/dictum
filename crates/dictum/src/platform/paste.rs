@@ -12,6 +12,7 @@
 //!
 //! Platform independent, so it is compiled (and tested) on every OS.
 
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -25,6 +26,35 @@ pub const SNAPSHOT_DELAY: Duration = Duration::from_millis(350);
 /// caller's clock, and Electron/Chromium apps or clipboard listeners can read early or twice across
 /// IPC before the paste completes.
 pub const RESTORE_MARGIN: Duration = Duration::from_millis(250);
+
+/// The text didn't get into the app (as far as Dictum can tell).
+#[derive(Debug)]
+pub struct NotInserted {
+    pub reason: anyhow::Error,
+    /// The text was left on the clipboard, so the user can paste it.
+    pub on_clipboard: bool,
+}
+
+impl NotInserted {
+    /// `result` of a paste while the text stays on the clipboard whatever happens.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    pub fn left_on_clipboard(result: anyhow::Result<()>) -> Result<(), Self> {
+        result.map_err(|reason| Self { reason, on_clipboard: true })
+    }
+}
+
+impl From<anyhow::Error> for NotInserted {
+    fn from(reason: anyhow::Error) -> Self {
+        Self { reason, on_clipboard: false }
+    }
+}
+
+impl fmt::Display for NotInserted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#}", self.reason)?;
+        if self.on_clipboard { f.write_str(" (left on the clipboard)") } else { Ok(()) }
+    }
+}
 
 /// One holder at a time, across threads; the [`Pass`] can be moved to another thread.
 pub struct Gate {

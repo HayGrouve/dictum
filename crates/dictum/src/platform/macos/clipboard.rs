@@ -91,13 +91,22 @@ fn write(pasteboard: &NSPasteboard, items: Vec<Retained<NSPasteboardItem>>) -> R
     Ok(())
 }
 
-/// Puts plain text on the pasteboard for good (no restore).
+fn mark_private(item: &NSPasteboardItem) {
+    let empty = NSData::new();
+    for marker in MARKER_TYPES {
+        item.setData_forType(&empty, &NSString::from_str(marker));
+    }
+}
+
+/// Puts plain text on the pasteboard for good (no restore), like all dictated text marked for
+/// clipboard managers to skip.
 pub fn set_text(text: &str) -> Result<()> {
     PENDING.with(|p| p.borrow_mut().take());
     let pasteboard = general();
     pasteboard.clearContents();
     let item = NSPasteboardItem::new();
     item.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    mark_private(&item);
     write(&pasteboard, vec![item])
 }
 
@@ -148,10 +157,7 @@ pub fn save_and_offer(text: &str) -> Result<()> {
     if !item.setDataProvider_forTypes(ProtocolObject::from_ref(&*provider), &types) {
         bail!("could not offer the text on the pasteboard");
     }
-    let empty = NSData::new();
-    for marker in MARKER_TYPES {
-        item.setData_forType(&empty, &NSString::from_str(marker));
-    }
+    mark_private(&item);
     write(&pasteboard, vec![item])?;
     let change_count = pasteboard.changeCount();
     PENDING.with(|p| *p.borrow_mut() = Some(Pending { saved, change_count, _provider: provider }));

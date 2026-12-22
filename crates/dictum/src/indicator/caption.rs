@@ -1,6 +1,9 @@
 //! The live caption above the pill: what has been recognised so far, in a bubble of the pill's
 //! material, its last [`LINES`] lines. Text that is new (or changed) since the last update fades
 //! in, and the bubble fades in when it first appears.
+//!
+//! Messages use the same bubble with a coloured dot in front, which tells them from dictated words,
+//! and show their first [`MESSAGE_LINES`] lines instead: what a message is about comes first.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -8,9 +11,12 @@ use std::time::{Duration, Instant};
 use fontdue::{Font, FontSettings, Metrics};
 
 use super::{
-    FILL_BOTTOM, FILL_TOP, RIM_BOTTOM, RIM_TOP, SHADOW, SHADOW_REACH, WHITE, mix, over, rgb, rounded_rect,
-    shadow,
+    DOT_RADIUS, FILL_BOTTOM, FILL_TOP, RIM_BOTTOM, RIM_TOP, SHADOW, SHADOW_REACH, WHITE, mix, over, rgb,
+    rounded_rect, shadow,
 };
+
+use crate::notice::Tone;
+use crate::ui::{AMBER, BLUE};
 
 /// Inter Medium (SIL Open Font License; see THIRD_PARTY_NOTICES.md): Latin, Greek and Cyrillic,
 /// so every language the speech model knows.
@@ -23,6 +29,10 @@ pub const MAX_HEIGHT: f32 = 2.0 * PAD_Y + LINES as f32 * LINE_HEIGHT;
 /// Between the bubble and the pill.
 pub const GAP: f32 = 8.0;
 pub const LINES: usize = 2;
+/// These fit in the frame where the pill is gone; above the pill there is room for [`LINES`].
+const MESSAGE_LINES: usize = 3;
+/// From the bubble's padding to a message's text: the dot and a gap.
+const DOT_INDENT: f32 = 2.0 * DOT_RADIUS + 9.0;
 const PAD_X: f32 = 14.0;
 const PAD_Y: f32 = 8.0;
 const FONT_SIZE: f32 = 14.0;
@@ -37,6 +47,8 @@ const APPEAR: Duration = Duration::from_millis(150);
 #[derive(Debug, Default, Clone)]
 pub struct Caption {
     text: String,
+    /// It is a message of this tone, not what was dictated.
+    tone: Option<Tone>,
     /// Bytes at the start of `text` that were already shown before its last change.
     kept: usize,
     changed: Option<Instant>,
@@ -45,8 +57,10 @@ pub struct Caption {
 }
 
 impl Caption {
-    /// Shows `text` (nothing if empty) from `now` on.
-    pub fn set(&mut self, text: &str, now: Instant) {
+    /// Shows `text` (nothing if empty) from `now` on: the dictation so far, or a message of the
+    /// given tone.
+    pub fn set(&mut self, text: &str, tone: Option<Tone>, now: Instant) {
+        self.tone = tone;
         if text == self.text {
             return;
         }
@@ -58,10 +72,6 @@ impl Caption {
         }
         self.text = text.to_owned();
         self.changed = Some(now);
-    }
-
-    pub fn text(&self) -> &str {
-        &self.text
     }
 
     /// How far the bubble has faded in (0–1).
@@ -100,6 +110,20 @@ struct Placed {
 struct Line {
     glyphs: Vec<Placed>,
     width: f32,
+}
+
+impl Line {
+    /// Marks the line as cut short, making room for the `ellipsis` (that wide) if need be.
+    fn end_with_ellipsis(&mut self, max_width: f32, ellipsis: f32) {
+        while self.width + ellipsis > max_width
+            && let Some(last) = self.glyphs.pop()
+        {
+            self.width = last.x;
+        }
+        let byte = self.glyphs.last().map_or(0, |g| g.byte);
+        self.glyphs.push(Placed { ch: '…', x: self.width, byte });
+        self.width += ellipsis;
+    }
 }
 
 /// Breaks `text` into lines at most `max_width` wide: at spaces, at line breaks, and inside a word
@@ -176,7 +200,7 @@ struct Glyph {
 /// alpha 0–1) and the text's coverage, split into what was shown before and what is new, over
 /// the rectangle `(x, y, width, height)` of the frame (physical pixels).
 struct Layer {
-    key: (String, usize, u32),
+    key: Key,
     x: u32,
     y: u32,
     width: u32,
@@ -206,14 +230,22 @@ impl Default for Captions {
     }
 }
 
+/// What a [`Layer`] depends on: the text, how much of it is not new, its tone, the scale (as
+/// bits) and where it goes.
+type Key = (String, usize, Option<Tone>, u32, u32);
+
 /// Where the bubble goes in a frame of `frame` physical pixels: centred on `center_x` (physical)
-/// with its bottom `GAP` above `pill_top` (logical).
+/// with its bottom at `bottom` (logical).
 #[derive(Debug, Clone, Copy)]
 pub struct Anchor {
     pub frame: (u32, u32),
     pub center_x: f32,
-    pub pill_top: f32,
+    pub bottom: f32,
     pub scale: f32,
+}
+
+fn key(caption: &Caption, anchor: Anchor) -> Key {
+    (caption.text.clone(), caption.kept, caption.tone, anchor.scale.to_bits(), anchor.bottom.to_bits())
 }
 
 impl Captions {
@@ -223,9 +255,9 @@ impl Captions {
         if caption.text.trim().is_empty() {
             return;
         }
-        let key = (caption.text.clone(), caption.kept, anchor.scale.to_bits());
+        let key = key(caption, anchor);
         if self.layer.as_ref().is_none_or(|layer| layer.key != key) {
-            self.layer = self.build(&caption.text, caption.kept, anchor).map(|layer| Layer { key, ..layer });
+            self.layer = self.build(caption, anchor);
         }
         let Some(layer) = &mut self.layer else { return };
         let (appear, fade) = (caption.appear(now), caption.fade(now));
@@ -240,7 +272,9 @@ impl Captions {
         }
     }
 
-    fn build(&mut self, text: &str, kept: usize, anchor: Anchor) -> Option<Layer> {
+    fn build(&mut self, caption: &Caption, anchor: Anchor) -> Option<Layer> {
+        let Caption { text, kept, tone, .. } = caption;
+        let dot = tone.map(|tone| if tone == Tone::Problem { AMBER } else { BLUE });
         let scale = anchor.scale;
         let px = FONT_SIZE * scale;
         let font = self.font.as_ref()?;
@@ -248,19 +282,30 @@ impl Captions {
             self.glyphs.clear();
             self.px = px;
         }
-        let max_width = ((MAX_WIDTH - 2.0 * PAD_X) * scale).floor();
-        let lines = wrap(text, max_width, &mut |ch| font.metrics(ch, px).advance_width, &mut |a, b| {
+        let indent = if dot.is_some() { DOT_INDENT } else { 0.0 };
+        let max_width = ((MAX_WIDTH - 2.0 * PAD_X - indent) * scale).floor();
+        let mut lines = wrap(text, max_width, &mut |ch| font.metrics(ch, px).advance_width, &mut |a, b| {
             font.horizontal_kern(a, b, px).unwrap_or(0.0)
         });
-        let cut = lines.len() > LINES;
-        let lines = &lines[lines.len().saturating_sub(LINES)..];
+        let room = ((anchor.bottom - SHADOW_REACH / 2.0 - 2.0 * PAD_Y) / LINE_HEIGHT) as usize;
+        let max_lines = if dot.is_some() { room.clamp(1, MESSAGE_LINES) } else { LINES };
+        let cut = lines.len() > max_lines;
+        if dot.is_none() {
+            lines.drain(..lines.len().saturating_sub(max_lines));
+        } else if cut {
+            lines.truncate(max_lines);
+            if let Some(line) = lines.last_mut() {
+                line.end_with_ellipsis(max_width, font.metrics('…', px).advance_width);
+            }
+        }
+        let dims_first_line = cut && dot.is_none();
         let text_width = lines.iter().map(|l| l.width).fold(0.0, f32::max).ceil();
 
         // The bubble, on whole physical pixels.
         let (frame_w, frame_h) = anchor.frame;
-        let bubble_w = (text_width + 2.0 * PAD_X * scale).round();
+        let bubble_w = (text_width + (2.0 * PAD_X + indent) * scale).round();
         let bubble_h = ((2.0 * PAD_Y + lines.len() as f32 * LINE_HEIGHT) * scale).round();
-        let bottom = ((anchor.pill_top - GAP) * scale).round();
+        let bottom = (anchor.bottom * scale).round();
         let (left, top) = ((anchor.center_x - bubble_w / 2.0).round(), bottom - bubble_h);
         // In logical pixels, as the pill is drawn.
         let center = ((left + bubble_w / 2.0) / scale, (top + bubble_h / 2.0) / scale);
@@ -275,6 +320,8 @@ impl Captions {
         let (width, height) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
         let mut bubble = vec![[0.0f32; 4]; (width * height) as usize];
         let cover = |distance: f32| (0.5 - distance * scale).clamp(0.0, 1.0);
+        // Beside the first line.
+        let dot_at = (left / scale + PAD_X + DOT_RADIUS, top / scale + PAD_Y + LINE_HEIGHT / 2.0);
         for row in 0..height {
             let y = ((y0 + row) as f32 + 0.5) / scale;
             let shade = ((y * scale - top) / bubble_h).clamp(0.0, 1.0);
@@ -299,6 +346,10 @@ impl Captions {
                         over(pixel, rim, cover(d));
                         over(pixel, fill, inside);
                     }
+                    if let Some(color) = dot {
+                        let from_dot = ((x - dot_at.0).powi(2) + (y - dot_at.1).powi(2)).sqrt();
+                        over(pixel, rgb(color), cover(from_dot - DOT_RADIUS));
+                    }
                 }
             }
         }
@@ -306,7 +357,7 @@ impl Captions {
         // The text, left-aligned, each line's baseline centred in its line height.
         let metrics = font.horizontal_line_metrics(px)?;
         let line_height = LINE_HEIGHT * scale;
-        let text_left = left + (PAD_X * scale).round();
+        let text_left = left + ((PAD_X + indent) * scale).round();
         let mut old = vec![0u8; bubble.len()];
         let mut new = vec![0u8; bubble.len()];
         for (n, line) in lines.iter().enumerate() {
@@ -314,7 +365,7 @@ impl Captions {
             let baseline =
                 (line_top + (line_height - (metrics.ascent - metrics.descent)) / 2.0 + metrics.ascent)
                     .round();
-            let alpha = if cut && n == 0 { CUT_LINE_ALPHA } else { 1.0 };
+            let alpha = if dims_first_line && n == 0 { CUT_LINE_ALPHA } else { 1.0 };
             for placed in &line.glyphs {
                 let glyph = self.glyphs.entry(placed.ch).or_insert_with(|| {
                     let (metrics, coverage) = font.rasterize(placed.ch, px);
@@ -323,7 +374,7 @@ impl Captions {
                 let m = glyph.metrics;
                 let gx = (text_left + placed.x).round() as i64 + i64::from(m.xmin);
                 let gy = baseline as i64 - i64::from(m.ymin) - m.height as i64;
-                let target = if placed.byte < kept { &mut old } else { &mut new };
+                let target = if placed.byte < *kept { &mut old } else { &mut new };
                 for r in 0..m.height {
                     for c in 0..m.width {
                         let (fx, fy) = (gx + c as i64 - i64::from(x0), gy + r as i64 - i64::from(y0));
@@ -337,7 +388,8 @@ impl Captions {
                 }
             }
         }
-        Some(Layer { key: Default::default(), x: x0, y: y0, width, height, bubble, old, new, settled: None })
+        let key = key(caption, anchor);
+        Some(Layer { key, x: x0, y: y0, width, height, bubble, old, new, settled: None })
     }
 }
 
@@ -412,6 +464,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_message_ends_with_an_ellipsis() {
+        let line = |max: f32| {
+            let mut line = wrap("abcdef", 100.0, &mut |_| 1.0, &mut |_, _| 0.0).remove(0);
+            line.end_with_ellipsis(max, 1.0);
+            assert!(line.width <= max);
+            line.glyphs.iter().map(|g| g.ch).collect::<String>()
+        };
+        assert_eq!(line(10.0), "abcdef…");
+        assert_eq!(line(6.0), "abcde…");
+    }
+
+    #[test]
     fn widths_and_byte_positions() {
         let wrapped = wrap("ab cd", 100.0, &mut |_| 2.0, &mut |_, _| -0.5);
         assert_eq!(wrapped.len(), 1);
@@ -431,17 +495,17 @@ mod tests {
     fn new_text_is_what_changed() {
         let now = Instant::now();
         let mut caption = Caption::default();
-        caption.set("And so my", now);
+        caption.set("And so my", None, now);
         assert_eq!((caption.kept, caption.appeared), (0, Some(now)), "all new, and the bubble appears");
         let later = now + Duration::from_millis(500);
-        caption.set("And so, my fellow", later);
+        caption.set("And so, my fellow", None, later);
         assert_eq!(caption.kept, "And so".len(), "the comma and what follows are new");
         assert_eq!(caption.appeared, Some(now), "the bubble was already there");
-        caption.set("Ура, ура", later);
-        caption.set("Ура, урааа", later);
+        caption.set("Ура, ура", None, later);
+        caption.set("Ура, урааа", None, later);
         assert_eq!(caption.kept, "Ура, ура".len());
-        caption.set("", later);
-        caption.set("again", later + Duration::from_secs(1));
+        caption.set("", None, later);
+        caption.set("again", None, later + Duration::from_secs(1));
         assert_eq!(caption.appeared, Some(later + Duration::from_secs(1)));
         assert_eq!(caption.fade(later + Duration::from_secs(1)), 0.0);
         assert_eq!(caption.fade(later + Duration::from_secs(2)), 1.0);

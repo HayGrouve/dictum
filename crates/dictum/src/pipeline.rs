@@ -19,7 +19,7 @@
 //! pause gets long (`LongPause`, 256 ms); if nothing more is said, that rewrite is the one the
 //! output waits for.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,7 +32,8 @@ use dictum_engine::{
     Vad,
 };
 
-use crate::hotkey::Style;
+use crate::flight::Flight;
+use crate::hotkey::{SETTLED, Style};
 use crate::polish::{Pending, Polisher};
 
 pub type SessionId = u64;
@@ -161,6 +162,8 @@ struct SpecState {
     kept: Vec<Kept>,
     /// Speculative transcripts (never empty) since the session's last early segment.
     transcripts: HashMap<(SessionId, SegmentKey), String>,
+    /// Sessions that became plain, until the worker has got their [`Job::Style`].
+    plain: HashSet<SessionId>,
 }
 
 impl SpecState {
@@ -274,6 +277,19 @@ impl SpecControl {
         self.state.lock().unwrap().transcripts.get(&(session, key)).cloned()
     }
 
+    fn set_plain(&self, session: SessionId, plain: bool) {
+        let sessions = &mut self.state.lock().unwrap().plain;
+        if plain {
+            sessions.insert(session)
+        } else {
+            sessions.remove(&session)
+        };
+    }
+
+    fn is_plain(&self, session: SessionId) -> bool {
+        self.state.lock().unwrap().plain.contains(&session)
+    }
+
     fn has_transcripts(&self, session: SessionId) -> bool {
         self.state.lock().unwrap().transcripts.keys().any(|&(s, _)| s == session)
     }
@@ -282,6 +298,9 @@ impl SpecControl {
         self.state.lock().unwrap().transcripts.retain(|&(s, _), _| s != session);
     }
 }
+
+/// [`SETTLED`] in samples: the audio is never ahead of the clock.
+const SETTLED_SAMPLES: u64 = SETTLED.as_millis() as u64 * dictum_engine::SAMPLE_RATE as u64 / 1000;
 
 /// Controller-side state of the recording in progress.
 struct Recording {
@@ -356,6 +375,8 @@ impl Dictation {
     /// Changes what happens to the current recording's text.
     pub fn set_style(&mut self, style: Style) {
         if let Some(rec) = &self.current {
+            // At once, not only when the worker gets there: it may be about to send the text off.
+            self.spec.set_plain(rec.session, style == Style::Plain);
             send(&self.jobs, Job::Style { session: rec.session, style });
         }
     }
@@ -374,6 +395,9 @@ impl Dictation {
                     let generation = self.spec.supersede();
                     send(&self.jobs, Job::Speculate { session, generation, segment });
                 }
+                // Until then it may become a plain dictation. The text is polished at the next
+                // pause, or at the release.
+                Some(Step::Polish(_)) if rec.samples < SETTLED_SAMPLES => {}
                 Some(Step::Polish(key)) => send(&self.jobs, Job::PolishAhead { session, key }),
                 Some(Step::KeepForCut(key)) => self.spec.keep_for_cut(session, key),
                 Some(Step::Segment { segment, reuses }) => {
@@ -452,6 +476,7 @@ pub struct Worker<T: Transcriber> {
     trailing_space: bool,
     polisher: Option<Arc<Polisher>>,
     preview: Option<Preview>,
+    flight: Arc<Flight>,
     sessions: HashMap<SessionId, SessionState>,
 }
 
@@ -464,6 +489,7 @@ impl<T: Transcriber> Worker<T> {
             trailing_space,
             polisher: None,
             preview: None,
+            flight: Arc::default(),
             sessions: HashMap::new(),
         }
     }
@@ -471,6 +497,12 @@ impl<T: Transcriber> Worker<T> {
     /// Sends each dictation's text so far to `preview` while it is being transcribed.
     pub fn with_preview(mut self, preview: Option<Preview>) -> Self {
         self.preview = preview;
+        self
+    }
+
+    /// Spares dictations that were cancelled after the release the rest of the work.
+    pub fn with_flight(mut self, flight: Arc<Flight>) -> Self {
+        self.flight = flight;
         self
     }
 
@@ -492,7 +524,12 @@ impl<T: Transcriber> Worker<T> {
     fn handle(&mut self, job: Job) -> Option<Done> {
         match job {
             Job::Style { session, style } => {
-                self.sessions.entry(session).or_default().style = style;
+                let state = self.sessions.entry(session).or_default();
+                state.style = style;
+                if style == Style::Plain {
+                    state.polish = None; // abandons the rewrite
+                    self.spec.set_plain(session, false); // known here from now on
+                }
                 None
             }
             Job::Speculate { session, generation, segment } => {
@@ -537,6 +574,9 @@ impl<T: Transcriber> Worker<T> {
                 self.spec.forget(session);
                 None
             }
+            Job::Finish { session, released, .. } if self.flight.is_cancelled(session) => {
+                Some(self.nothing(session, released))
+            }
             Job::Finish { session, mut segments, released } => {
                 let mut speculation =
                     if self.spec.has_transcripts(session) { Speculation::Miss } else { Speculation::None };
@@ -552,6 +592,10 @@ impl<T: Transcriber> Worker<T> {
                         speculation = Speculation::Hit;
                     }
                     self.sessions.entry(session).or_default().parts.push(text);
+                }
+                if self.flight.is_cancelled(session) {
+                    // Above all, don't send its text off to be polished.
+                    return Some(self.nothing(session, released));
                 }
                 self.spec.forget(session);
                 let state = self.sessions.remove(&session).unwrap_or_default();
@@ -593,12 +637,20 @@ impl<T: Transcriber> Worker<T> {
         }
     }
 
+    /// Forgets a cancelled session; the output still hears that it is over.
+    fn nothing(&mut self, session: SessionId, released: Instant) -> Done {
+        self.sessions.remove(&session);
+        self.spec.forget(session);
+        let latency = released.elapsed();
+        Done { session, text: None, polish: None, latency, speculation: Speculation::None }
+    }
+
     /// Starts rewriting the text the dictation would have if it ended at this (long) pause, where
     /// `last` is the speculative transcript of the final segment.
     fn polish_ahead(&mut self, session: SessionId, last: String) {
         let Some(polisher) = &self.polisher else { return };
         let Some(state) = self.sessions.get_mut(&session) else { return };
-        if state.style != Style::Polish {
+        if state.style != Style::Polish || self.spec.is_plain(session) {
             return;
         }
         let joined = text::join_segments(state.parts.iter().cloned().chain([last]));
@@ -1101,6 +1153,53 @@ mod tests {
     }
 
     #[test]
+    fn a_dictation_cancelled_after_the_release_is_not_polished() {
+        // Transcribing blocks until the test has cancelled.
+        struct Slow(Receiver<()>);
+        impl Transcriber for Slow {
+            fn transcribe(&mut self, _: &[f32], interrupt: Option<&Interrupt>) -> Result<Option<String>> {
+                if interrupt.is_some() {
+                    return Ok(None);
+                }
+                self.0.recv().unwrap();
+                Ok(Some("text".into()))
+            }
+        }
+        let shout = Arc::new(Shout::default());
+        let flight = Arc::new(Flight::default());
+        let (go, wait) = crossbeam_channel::unbounded();
+        let leftover = wait.clone();
+        let (jobs, jobs_rx) = crossbeam_channel::unbounded();
+        let (done_tx, done) = crossbeam_channel::unbounded();
+        let spec = SpecControl::new().unwrap();
+        let worker = Worker::new(Slow(wait), spec.clone(), TextOptions::default(), true)
+            .with_polisher(Some(Polisher::new(shout.clone(), Duration::from_secs(5))))
+            .with_flight(flight.clone());
+        let worker = std::thread::spawn(move || worker.run(jobs_rx, done_tx));
+        let mut dictation = Dictation::new(jobs, spec, Some(Vad::new().unwrap()));
+        for cancel in [true, false] {
+            dictation.start(16_000, Style::Polish);
+            feed(&mut dictation, &jfk_until(2.4));
+            flight.takes_off(dictation.session());
+            dictation.stop(Instant::now()).unwrap();
+            assert_eq!(cancel && flight.cancel(), cancel);
+            go.send(()).unwrap();
+            let done = done.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(done.session, dictation.session(), "the output still hears of it");
+            assert_eq!((done.text.is_none(), done.polish.is_none()), (cancel, cancel));
+            if let Some(pending) = done.polish {
+                pending.wait().unwrap();
+            } else {
+                // Not used if the cancel came before the transcription.
+                while leftover.try_recv().is_ok() {}
+            }
+        }
+        drop(dictation);
+        worker.join().unwrap();
+        assert_eq!(shout.0.load(Ordering::SeqCst), 1, "only the one that wasn't cancelled");
+    }
+
+    #[test]
     fn plain_dictations_are_not_polished() {
         let shout = Arc::new(Shout::default());
         let mut rig = rig_with(false, Some(Polisher::new(shout.clone(), Duration::from_secs(5))));
@@ -1113,6 +1212,52 @@ mod tests {
         assert!(done.text.is_some() && done.polish.is_none());
         finish(rig);
         assert_eq!(shout.0.load(Ordering::SeqCst), 0);
+    }
+
+    /// The polish hotkey was only the first part of the plain one.
+    #[test]
+    fn what_becomes_a_plain_dictation_is_not_sent() {
+        let mut audio = jfk()[..16_000 * 7].to_vec();
+        audio.extend(vec![0.0; 16_000]);
+        let shout = Arc::new(Shout::default());
+        let polisher = || Some(Polisher::new(shout.clone(), Duration::from_secs(5)));
+
+        // Before there was anything to send.
+        let mut rig = rig_with(false, polisher());
+        rig.dictation.start(16_000, Style::Polish);
+        feed(&mut rig.dictation, &audio[..16_000 / 2]);
+        rig.dictation.set_style(Style::Plain);
+        feed(&mut rig.dictation, &audio[16_000 / 2..]);
+        rig.dictation.stop(Instant::now()).unwrap();
+        let done = rig.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(done.text.is_some() && done.polish.is_none());
+        finish(rig);
+        assert_eq!(shout.0.load(Ordering::SeqCst), 0);
+
+        // While the worker is still busy with what was said, so the rewrite is only queued.
+        struct Unused;
+        impl Transcriber for Unused {
+            fn transcribe(&mut self, _: &[f32], _: Option<&Interrupt>) -> Result<Option<String>> {
+                unreachable!()
+            }
+        }
+        let spec = SpecControl::new().unwrap();
+        let mut worker =
+            Worker::new(Unused, spec.clone(), TextOptions::default(), false).with_polisher(polisher());
+        let key = SegmentKey { start: 0, end: 16_000 };
+        spec.end(Some((1, key, "some text".into())));
+        worker.handle(Job::Style { session: 1, style: Style::Polish });
+        spec.set_plain(1, true);
+        worker.handle(Job::PolishAhead { session: 1, key });
+        assert!(worker.sessions[&1].polish.is_none());
+        assert_eq!(shout.0.load(Ordering::SeqCst), 0);
+
+        // After a pause: the rewrite is dropped, and the text stays as it was said.
+        spec.set_plain(1, false);
+        worker.handle(Job::PolishAhead { session: 1, key });
+        assert!(worker.sessions[&1].polish.is_some());
+        worker.handle(Job::Style { session: 1, style: Style::Plain });
+        assert!(worker.sessions[&1].polish.is_none());
     }
 
     #[test]
@@ -1157,7 +1302,11 @@ mod tests {
         let speech = jfk();
         // A short pause after "Americans" → speculation starts and blocks.
         feed(&mut rig.dictation, &jfk_until(2.4));
-        std::thread::sleep(Duration::from_millis(50));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rig.calls.speculative.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the speculation never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         feed(&mut rig.dictation, &speech[16_000 * 3..16_000 * 5]); // keeps talking, releases
         rig.dictation.stop(Instant::now()).unwrap();
         // The blocked speculation must be interrupted so the final text still arrives.
