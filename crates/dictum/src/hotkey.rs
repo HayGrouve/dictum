@@ -93,9 +93,9 @@ impl Os {
 /// Why a hotkey shouldn't be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    /// Follows "… can't be the hotkey: ".
+    /// Follows "… can't be the hotkey: ", or "… works badly as the hotkey: " if it fires.
     pub reason: String,
-    /// It does work, just badly: a config file that already has it keeps it, with a warning.
+    /// It does work, just badly: a config file that already has it keeps it.
     pub fires: bool,
 }
 
@@ -185,12 +185,12 @@ impl Hotkey {
         }
         let shortcut = self.combo.iter().any(|m| m.is_modifier() && !m.is_shift());
         if !shortcut && self.combo.iter().filter_map(|m| m.exact()).any(Key::types) {
-            let reason = "it would go off while you type; add Ctrl or Alt, or use a key that types nothing";
+            let reason = "it goes off while you type; add Ctrl or Alt, or use a key that types nothing";
             return Some(Refusal { reason: reason.into(), fires: true });
         }
-        for (key, does) in [(hands_free, "keeps recording hands-free"), (cancel, "cancels")] {
+        for (key, does) in [(hands_free, "switches to hands-free"), (cancel, "cancels")] {
             if self.contains(key) {
-                let reason = format!("{} is the key that {does} while you hold the hotkey", key_name(key));
+                let reason = format!("{} also {does}", key_name(key));
                 return Some(Refusal { reason, fires: true });
             }
         }

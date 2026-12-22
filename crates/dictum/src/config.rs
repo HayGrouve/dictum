@@ -145,7 +145,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hotkey: if cfg!(target_os = "macos") { "fn" } else { "ctrl+win" }.to_string(),
+            hotkey: default_hotkey(Os::HERE).to_string(),
             hands_free_key: "space".to_string(),
             cancel_key: "escape".to_string(),
             copy_last_hotkey: String::new(),
@@ -198,8 +198,10 @@ pub enum KeySetting {
 pub struct KeyProblem {
     pub setting: KeySetting,
     pub message: String,
-    /// What Dictum does about it.
+    /// What Dictum does about it, or the user could.
     pub meanwhile: String,
+    /// The setting is in use all the same; it only works badly.
+    pub works: bool,
 }
 
 impl fmt::Display for KeyProblem {
@@ -216,10 +218,11 @@ impl Config {
         self.bindings_on(Os::HERE)
     }
 
-    fn bindings_on(&self, os: Os) -> (Bindings, Vec<KeyProblem>) {
+    /// [`Self::bindings`] for a given system, so each one's rules are tested everywhere.
+    pub fn bindings_on(&self, os: Os) -> (Bindings, Vec<KeyProblem>) {
         let mut problems = Vec::new();
-        let mut report = |setting, message: String, meanwhile: String| {
-            problems.push(KeyProblem { setting, message, meanwhile });
+        let mut add = |setting, message, meanwhile, works| {
+            problems.push(KeyProblem { setting, message, meanwhile, works });
         };
 
         let mut key = |setting, name: &str, spec: &str, default: Key| {
@@ -233,7 +236,7 @@ impl Config {
             });
             parsed.unwrap_or_else(|reason| {
                 let using = format!("Using {} instead.", hotkey::key_name(default));
-                report(setting, format!("`{name}` can't be used: {reason}."), using);
+                add(setting, format!("`{name}` can't be used: {reason}."), using, false);
                 default
             })
         };
@@ -242,51 +245,56 @@ impl Config {
         let mut cancel = key(KeySetting::CancelKey, "cancel_key", &self.cancel_key, Key::Escape);
         if hands_free == cancel {
             let message = "`hands_free_key` and `cancel_key` are the same key.".to_string();
-            report(KeySetting::HandsFreeKey, message, "Using Space and Esc instead.".into());
+            add(KeySetting::HandsFreeKey, message, "Using Space and Esc instead.".into(), false);
             (hands_free, cancel) = (Key::Space, Key::Escape);
         }
 
+        const PICK: &str = "Pick another one in Settings.";
         let hotkey = match usable(&self.hotkey, |h| h.refusal(os, hands_free, cancel)) {
             Ok(hotkey) => hotkey,
-            Err((fires, reason)) => {
+            Err((Some(hotkey), reason)) => {
+                add(
+                    KeySetting::Hotkey,
+                    format!("{hotkey} works badly as the hotkey: {reason}."),
+                    PICK.into(),
+                    true,
+                );
+                hotkey
+            }
+            Err((None, reason)) => {
+                let default = Hotkey::parse(default_hotkey(os)).expect("the default hotkey is valid");
                 let message = format!("{} can't be the hotkey: {reason}.", shown(&self.hotkey));
-                match fires {
-                    Some(hotkey) => {
-                        report(KeySetting::Hotkey, message, "Pick another one in Settings.".into());
-                        hotkey
-                    }
-                    None => {
-                        let default = default_hotkey(os);
-                        report(KeySetting::Hotkey, message, format!("Using {default} instead."));
-                        if default.contains(hands_free) || default.contains(cancel) {
-                            (hands_free, cancel) = (Key::Space, Key::Escape);
-                        }
-                        default
-                    }
+                add(KeySetting::Hotkey, message, format!("Using {default} instead."), false);
+                if default.contains(hands_free) || default.contains(cancel) {
+                    (hands_free, cancel) = (Key::Space, Key::Escape);
                 }
+                default
             }
         };
 
         let polish = match self.polish.hotkey.trim() {
             "" => None,
             spec => match usable(spec, |h| h.refusal(os, hands_free, cancel)) {
-                Ok(polish) if polish == hotkey => {
+                Ok(polish) | Err((Some(polish), _)) if polish == hotkey => {
                     let message = format!("{polish} is already the dictation hotkey.");
-                    report(KeySetting::PolishHotkey, message, "Polished prompts are off.".into());
+                    add(KeySetting::PolishHotkey, message, "Polished prompts are off.".into(), false);
                     None
                 }
                 Ok(polish) => Some(polish),
-                Err((fires, reason)) => {
-                    let fires = fires.filter(|polish| *polish != hotkey);
-                    let meanwhile = if fires.is_some() {
-                        "Pick another one in Settings."
-                    } else {
-                        "Polished prompts are off."
-                    };
+                Err((Some(polish), reason)) => {
+                    add(
+                        KeySetting::PolishHotkey,
+                        format!("{polish} works badly for polished prompts: {reason}."),
+                        PICK.into(),
+                        true,
+                    );
+                    Some(polish)
+                }
+                Err((None, reason)) => {
                     let message =
                         format!("{} can't be the hotkey for polished prompts: {reason}.", shown(spec));
-                    report(KeySetting::PolishHotkey, message, meanwhile.into());
-                    fires
+                    add(KeySetting::PolishHotkey, message, "Polished prompts are off.".into(), false);
+                    None
                 }
             },
         };
@@ -296,23 +304,18 @@ impl Config {
             spec => match usable(spec, |h| h.copy_refusal(os, hands_free, cancel)) {
                 Ok(copy) if copy == hotkey || Some(&copy) == polish.as_ref() => {
                     let message = format!("`copy_last_hotkey` is {copy}, which already dictates.");
-                    report(KeySetting::CopyLastHotkey, message, "It is off.".into());
+                    add(KeySetting::CopyLastHotkey, message, "It is off.".into(), false);
                     None
                 }
                 Ok(copy) => Some(copy),
                 Err((_, reason)) => {
                     let message = format!("`copy_last_hotkey` can't be {}: {reason}.", shown(spec));
-                    report(KeySetting::CopyLastHotkey, message, "It is off.".into());
+                    add(KeySetting::CopyLastHotkey, message, "It is off.".into(), false);
                     None
                 }
             },
         };
         (Bindings { hotkey, polish, copy_last, hands_free, cancel }, problems)
-    }
-
-    /// What is wrong with one key setting, if anything.
-    pub fn key_problem(&self, setting: KeySetting) -> Option<KeyProblem> {
-        self.bindings().1.into_iter().find(|p| p.setting == setting)
     }
 
     pub fn text_options(&self) -> dictum_engine::text::TextOptions {
@@ -359,9 +362,11 @@ impl Config {
     }
 }
 
-fn default_hotkey(os: Os) -> Hotkey {
-    let spec = if os == Os::MacOs { "fn" } else { "ctrl+win" };
-    Hotkey::parse(spec).expect("the default hotkey is valid")
+fn default_hotkey(os: Os) -> &'static str {
+    match os {
+        Os::Windows => "ctrl+win",
+        Os::MacOs => "fn",
+    }
 }
 
 /// A hotkey as Dictum names it, or as written if it isn't one.
@@ -716,65 +721,108 @@ mod tests {
         assert!(Config::parse("sounds = 3").is_err());
     }
 
+    const BOTH: [Os; 2] = [Os::Windows, Os::MacOs];
+
+    /// The bindings on `os`, whichever system this runs on: that one's default hotkey, too.
     fn on(os: Os, text: &str) -> (Bindings, Vec<KeyProblem>) {
-        Config::parse(text).unwrap().bindings_on(os)
+        let mut config = Config::parse(text).unwrap();
+        if !text.parse::<DocumentMut>().unwrap().contains_key("hotkey") {
+            config.hotkey = default_hotkey(os).into();
+        }
+        config.bindings_on(os)
+    }
+
+    fn key(spec: &str) -> Hotkey {
+        Hotkey::parse(spec).unwrap()
+    }
+
+    #[test]
+    fn the_defaults_have_no_problems() {
+        for os in BOTH {
+            let (bindings, problems) = on(os, "");
+            assert_eq!((bindings.hotkey, problems), (key(default_hotkey(os)), vec![]), "{os:?}");
+        }
     }
 
     #[test]
     fn a_bad_hotkey_never_stops_dictation() {
         // Nonsense, or a key the system never shows us: the default takes over.
-        for (text, says) in [
-            ("hotkey = \"ctrl+banana\"", "“banana”"),
-            ("hotkey = \"\"", "key"),
-            ("hotkey = \"fn\"", "never sees it"),
+        for (os, text, says) in [
+            (Os::Windows, "hotkey = \"ctrl+banana\"", "“banana”"),
+            (Os::MacOs, "hotkey = \"ctrl+banana\"", "“banana”"),
+            (Os::Windows, "hotkey = \"\"", "key"),
+            (Os::MacOs, "hotkey = \"\"", "key"),
+            (Os::Windows, "hotkey = \"fn\"", "never sees it"),
+            (Os::MacOs, "hotkey = \"caps_lock\"", "Caps Lock"),
         ] {
-            let (bindings, problems) = on(Os::Windows, text);
-            assert_eq!(bindings.hotkey, Hotkey::parse("ctrl+win").unwrap());
+            let default = key(default_hotkey(os));
+            let (bindings, problems) = on(os, text);
+            assert_eq!(bindings.hotkey, default);
             assert_eq!(problems.len(), 1, "{problems:?}");
-            assert_eq!(problems[0].setting, KeySetting::Hotkey);
+            assert!(problems[0].setting == KeySetting::Hotkey && !problems[0].works);
             assert!(problems[0].message.contains(says), "{}", problems[0]);
-            assert!(problems[0].meanwhile.starts_with("Using Ctrl+"), "{}", problems[0]);
+            assert_eq!(problems[0].meanwhile, format!("Using {default} instead."));
         }
-        // The preset of earlier versions keeps working, with a warning.
-        let (bindings, problems) = on(Os::Windows, "hotkey = \"ctrl+shift+space\"\nsounds = false");
-        assert_eq!(bindings.hotkey, Hotkey::parse("ctrl+shift+space").unwrap());
-        assert_eq!(problems.len(), 1);
-        assert!(problems[0].to_string().ends_with("Pick another one in Settings."), "{}", problems[0]);
         let (bindings, problems) = on(Os::MacOs, "hotkey = \"fn\"");
-        assert_eq!((bindings.hotkey, problems.len()), (Hotkey::parse("fn").unwrap(), 0));
+        assert_eq!((bindings.hotkey, problems.len()), (key("fn"), 0));
+    }
+
+    #[test]
+    fn presets_of_earlier_versions_keep_working() {
+        for os in BOTH {
+            let (bindings, problems) =
+                on(os, "hotkey = \"ctrl+shift+space\"\n[polish]\nhotkey = \"ctrl+f9+space\"\n");
+            assert_eq!(bindings.hotkey, key("ctrl+shift+space"));
+            assert_eq!(bindings.polish, Some(key("ctrl+f9+space")));
+            assert!(problems.iter().all(|p| p.works), "{problems:?}");
+            let messages: Vec<&str> = problems.iter().map(|p| p.message.as_str()).collect();
+            assert_eq!(
+                messages,
+                [
+                    "Ctrl+Shift+Space works badly as the hotkey: Space also switches to hands-free.",
+                    "Ctrl+F9+Space works badly for polished prompts: Space also switches to hands-free.",
+                ]
+            );
+        }
     }
 
     #[test]
     fn bad_optional_keys_fall_back_too() {
-        let (bindings, problems) = on(
-            Os::Windows,
-            "hands_free_key = \"fn\"\ncancel_key = \"nope\"\ncopy_last_hotkey = \"c\"\n\
-             [polish]\nhotkey = \"fn+shift\"\n",
-        );
-        assert_eq!((bindings.hands_free, bindings.cancel), (Key::Space, Key::Escape));
-        assert!(bindings.polish.is_none() && bindings.copy_last.is_none());
-        let settings: Vec<KeySetting> = problems.iter().map(|p| p.setting).collect();
-        assert_eq!(
-            settings,
-            [
-                KeySetting::HandsFreeKey,
-                KeySetting::CancelKey,
-                KeySetting::PolishHotkey,
-                KeySetting::CopyLastHotkey
-            ]
-        );
+        for (os, unseen) in [(Os::Windows, "fn"), (Os::MacOs, "f21")] {
+            let (bindings, problems) = on(
+                os,
+                &format!(
+                    "hands_free_key = \"{unseen}\"\ncancel_key = \"nope\"\ncopy_last_hotkey = \"c\"\n\
+                     [polish]\nhotkey = \"{unseen}+shift\"\n"
+                ),
+            );
+            assert_eq!((bindings.hands_free, bindings.cancel), (Key::Space, Key::Escape));
+            assert!(bindings.polish.is_none() && bindings.copy_last.is_none());
+            let settings: Vec<KeySetting> = problems.iter().map(|p| p.setting).collect();
+            assert_eq!(
+                settings,
+                [
+                    KeySetting::HandsFreeKey,
+                    KeySetting::CancelKey,
+                    KeySetting::PolishHotkey,
+                    KeySetting::CopyLastHotkey
+                ]
+            );
 
-        let (bindings, problems) = on(Os::Windows, "hands_free_key = \"f9\"\ncancel_key = \"f9\"\n");
-        assert_eq!((bindings.hands_free, bindings.cancel, problems.len()), (Key::Space, Key::Escape, 1));
-        // The default hotkey takes over, and the polish hotkey was the same.
-        let (bindings, problems) = on(Os::Windows, "hotkey = \"fn\"\n[polish]\nhotkey = \"ctrl+win\"\n");
-        assert_eq!(bindings.hotkey, Hotkey::parse("ctrl+win").unwrap());
-        assert!(bindings.polish.is_none());
-        assert_eq!(problems.len(), 2);
+            let (bindings, problems) = on(os, "hands_free_key = \"f9\"\ncancel_key = \"f9\"\n");
+            assert_eq!((bindings.hands_free, bindings.cancel, problems.len()), (Key::Space, Key::Escape, 1));
+            // The default hotkey takes over, and the polish hotkey was the same.
+            let default = default_hotkey(os);
+            let (bindings, problems) =
+                on(os, &format!("hotkey = \"{unseen}\"\n[polish]\nhotkey = \"{default}\"\n"));
+            assert_eq!(bindings.hotkey, key(default));
+            assert!(bindings.polish.is_none());
+            assert_eq!(problems.len(), 2);
 
-        let (bindings, problems) = on(Os::Windows, "copy_last_hotkey = \"ctrl+win+c\"\n");
-        assert_eq!(bindings.copy_last, Some(Hotkey::parse("ctrl+win+c").unwrap()));
-        assert!(problems.is_empty());
+            let (bindings, problems) = on(os, "copy_last_hotkey = \"ctrl+win+c\"\n");
+            assert_eq!(bindings.copy_last, Some(key("ctrl+win+c")));
+            assert!(problems.is_empty());
+        }
     }
 
     #[test]
