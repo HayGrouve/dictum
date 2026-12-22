@@ -1,51 +1,155 @@
 name: CI
 
+# What runs when:
+#   pull request   everything
+#   push to main   everything, unless a pull request already tested exactly these files
+#   tag v*         everything, always; then sign the macOS app and publish the release
+#   weekly         everything on main: links that died, new advisories, new runner images
+#                  (and it keeps the caches that pull requests start from alive)
+# "All checks passed" sums it up and is the one check to require before merging.
 on:
   push:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
   workflow_dispatch:
 
-permissions:
-  contents: read
+# Every job asks for what it needs.
+permissions: {}
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Never stop a release halfway.
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
   # Tests use the dev profile; the engine crate is still built with opt-level 3 (Cargo.toml).
   # Pinned model revision; bump together with crates/dictum-engine/src/model.rs.
-  MODEL_CACHE_KEY: parakeet-tdt-0.6b-v3-int8-8f23f0c-fp32dec
+  MODEL_CACHE_KEY: parakeet-tdt-0.6b-v3-int8-676e7df-fp32dec
 
 jobs:
-  lint:
-    name: Format + clippy (Linux and Windows targets)
+  plan:
+    name: Decide what to run
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tree: ${{ steps.plan.outputs.tree }}
+      full: ${{ steps.plan.outputs.full }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - name: Tag must match the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match version $version in Cargo.toml"
+            exit 1
+          fi
+      # A pull request is tested as it would look once merged. If main then holds the very same
+      # files (this workflow included), testing them again proves nothing. A run that passed
+      # leaves an artifact named after the files' Git tree; runs from forks don't count.
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          full=true
+          if [ "$MAIN_PUSH" = true ]; then
+            tested=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tested-$tree" --jq \
+              "[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == $REPOSITORY_ID)] | length") ||
+              tested=0
+            if [ "${tested:-0}" -gt 0 ]; then
+              full=false
+              echo "These files (tree $tree) already passed in a pull request; platform tests are skipped." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Format + clippy (Linux, Windows and macOS targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
           components: clippy, rustfmt
-          targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
+          targets: x86_64-pc-windows-msvc, aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+
+  # The other jobs keep the model in a cache, so only this one notices a dead download link.
+  model-links:
+    name: Model downloads resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test -p dictum-engine --lib manifest_urls_resolve -- --ignored --nocapture
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Exceptions, each with its reason, are in deny.toml.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
 
   windows:
     name: Windows build + tests (real model, real desktop)
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
     env:
       DICTUM_MODEL_DIR: ${{ github.workspace }}\.models
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .models
           key: ${{ env.MODEL_CACHE_KEY }}
@@ -61,9 +165,10 @@ jobs:
             cargo test -p dictum platform::windows::tests -- --nocapture --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Engine tests (accuracy + latency on real speech)
+      # Latency is measured on Linux only: it takes minutes and tests the same engine code.
+      - name: Engine tests (accuracy on real speech)
         timeout-minutes: 20
-        run: cargo test -p dictum-engine -- --nocapture --test-threads=1
+        run: cargo test -p dictum-engine --lib --test accuracy -- --nocapture --test-threads=1
       - name: Build release
         run: cargo build --release -p dictum
       - name: Package
@@ -91,33 +196,171 @@ jobs:
           Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md dist\
           Get-ChildItem dist | Format-Table Name, Length
           Compress-Archive -Path dist\* -DestinationPath dictum-windows-x64.zip
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dictum-windows-x64
           path: dictum-windows-x64.zip
+          if-no-files-found: error
+
+  macos:
+    name: macOS build + tests (real model)
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      DICTUM_MODEL_DIR: ${{ github.workspace }}/.models
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .models
+          key: ${{ env.MODEL_CACHE_KEY }}
+      - name: App tests
+        run: cargo test -p dictum -- --nocapture --test-threads=1
+      - name: Engine tests (accuracy on real speech)
+        run: cargo test -p dictum-engine --lib --test accuracy -- --nocapture --test-threads=1
+      # Signed ad hoc. The signing key never meets code that is built or tested here: releases
+      # are signed afterwards, in "Sign the macOS app".
+      - name: Build Dictum.app
+        run: |
+          scripts/macos-bundle.sh --zip
+          codesign --verify --strict --verbose=2 target/release/Dictum.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dictum-macos-arm64-adhoc
+          path: target/release/dictum-macos-arm64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux tests (real model, latency)
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      DICTUM_MODEL_DIR: ${{ github.workspace }}/.models
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .models
+          key: ${{ env.MODEL_CACHE_KEY }}
+      - run: cargo test --workspace -- --nocapture --test-threads=1
+
+  gate:
+    name: All checks passed
+    if: always()
+    needs: [plan, lint, model-links, audit, windows, macos, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job must have passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          # Only the platform jobs may be skipped, and only when the plan said so.
+          echo "$NEEDS" | jq -e '
+            (.plan.outputs.full == "false") as $tested
+            | to_entries
+            | all(.value.result == "success"
+                  or ($tested and .value.result == "skipped"
+                      and (.key | IN("windows", "macos", "linux"))))' > /dev/null
+      - name: Remember which files passed
+        if: github.event_name == 'pull_request'
+        run: echo "$GITHUB_SHA" > tested.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: tested-${{ needs.plan.outputs.tree }}
+          path: tested.txt
+          retention-days: 14
+          overwrite: true
+
+  # Releases must be signed with "Dictum Signing" so macOS permissions survive updates. This is
+  # the only job that sees the key, only for a pushed tag, and it runs none of the project's code.
+  macos-sign:
+    name: Sign the macOS app
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: gate
+    runs-on: macos-latest
+    timeout-minutes: 15
+    environment: release
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dictum-macos-arm64-adhoc
+          path: unsigned
+      - name: Unpack
+        run: ditto -x -k unsigned/dictum-macos-arm64.zip app
+      - name: Import the signing identity
+        env:
+          P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then
+            echo "::error::MACOS_SIGNING_P12 is not set; releases must be signed (scripts/macos-signing-cert.sh)"
+            exit 1
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/identity.p12"
+          security create-keychain -p "" "$keychain"
+          security set-keychain-settings "$keychain"
+          security unlock-keychain -p "" "$keychain"
+          security import "$RUNNER_TEMP/identity.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/identity.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+      - name: Sign and pack
+        run: |
+          codesign --force --sign "Dictum Signing" --identifier com.github.haygrouve.dictum app/Dictum.app
+          codesign --verify --strict --verbose=2 app/Dictum.app
+          # Permissions stick to the certificate; an ad hoc signature would name a cdhash instead.
+          codesign -d -r- app/Dictum.app 2>&1 | tee requirement.txt
+          grep -q 'identifier "com.github.haygrouve.dictum" and certificate leaf' requirement.txt
+          # Packed like scripts/macos-bundle.sh does.
+          ditto -c -k --norsrc --noextattr --noacl --keepParent app/Dictum.app dictum-macos-arm64.zip
+      - name: Remove the signing identity
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dictum-macos-arm64
+          path: dictum-macos-arm64.zip
+          if-no-files-found: error
 
   release:
     name: Publish release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint, windows, macos, linux]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [gate, macos-sign]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - name: Tag must match the version in Cargo.toml
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ "$TAG" != "v$version" ]; then
-            echo "::error::Tag $TAG does not match version $version in Cargo.toml"
-            exit 1
-          fi
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dictum-windows-x64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dictum-macos-arm64
       - env:
@@ -126,66 +369,3 @@ jobs:
         run: |
           gh release create "$TAG" dictum-windows-x64.zip dictum-macos-arm64.zip \
             --repo "$GITHUB_REPOSITORY" --title "Dictum $TAG" --generate-notes
-
-  macos:
-    name: macOS build + tests (real model)
-    runs-on: macos-latest
-    env:
-      DICTUM_MODEL_DIR: ${{ github.workspace }}/.models
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
-        with:
-          path: .models
-          key: ${{ env.MODEL_CACHE_KEY }}
-      - run: cargo test --workspace -- --nocapture --test-threads=1
-      # Releases must be signed with "Dictum Signing" so permissions survive updates; other
-      # builds (e.g. pull requests from forks, which get no secrets) fall back to ad hoc.
-      - name: Signing identity
-        env:
-          P12: ${{ secrets.MACOS_SIGNING_P12 }}
-          PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
-        run: |
-          if [ -z "$P12" ]; then
-            if [ "$GITHUB_REF_TYPE" = tag ]; then
-              echo "::error::MACOS_SIGNING_P12 is not set; releases must be signed (scripts/macos-signing-cert.sh)"
-              exit 1
-            fi
-            echo "no signing identity; the app will be signed ad hoc"
-            exit 0
-          fi
-          keychain="$RUNNER_TEMP/signing.keychain-db"
-          echo "$P12" | base64 --decode > "$RUNNER_TEMP/identity.p12"
-          security create-keychain -p "" "$keychain"
-          security set-keychain-settings "$keychain"
-          security unlock-keychain -p "" "$keychain"
-          security import "$RUNNER_TEMP/identity.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" "$keychain" >/dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          rm "$RUNNER_TEMP/identity.p12"
-      - name: Build Dictum.app
-        run: |
-          scripts/macos-bundle.sh --zip
-          codesign --verify --strict --verbose=2 target/release/Dictum.app
-          codesign -d -r- target/release/Dictum.app
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dictum-macos-arm64
-          path: target/release/dictum-macos-arm64.zip
-
-  linux:
-    name: Linux tests (real model)
-    runs-on: ubuntu-latest
-    env:
-      DICTUM_MODEL_DIR: ${{ github.workspace }}/.models
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
-        with:
-          path: .models
-          key: ${{ env.MODEL_CACHE_KEY }}
-      - run: cargo test --workspace -- --nocapture --test-threads=1
