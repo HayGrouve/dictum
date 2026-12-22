@@ -33,7 +33,7 @@ const TIMER: usize = 1;
 const MARGIN: f32 = 20.0;
 
 /// Reusable 32-bit premultiplied BGRA surface for `UpdateLayeredWindow`, avoiding 30 GDI
-/// allocations per second on the main (keyboard hook) thread.
+/// allocations per second on the main thread.
 struct Surface {
     dc: HDC,
     bitmap: HBITMAP,

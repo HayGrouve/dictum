@@ -2,24 +2,28 @@
 //! edit control, and the global keyboard hook. GitHub's Windows runners provide an interactive
 //! session; anywhere without one these tests report "SKIPPED" and pass.
 
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::Receiver;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetFocus, VK_RCONTROL, VK_SPACE,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, SetFocus, VK_C, VK_ESCAPE,
+    VK_LCONTROL, VK_LMENU, VK_RCONTROL, VK_SPACE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CB_SETCURSEL, CBN_SELCHANGE, CreateWindowExW, DestroyWindow, DispatchMessageW, GetDlgItem,
     GetForegroundWindow, GetWindowTextW, IDCANCEL, IDOK, MSG, PM_REMOVE, PeekMessageW, SW_SHOW,
     SendDlgItemMessageW, SendMessageW, SetForegroundWindow, ShowWindow, TranslateMessage, WM_COMMAND,
-    WS_BORDER, WS_POPUP, WS_VISIBLE,
+    WM_KEYDOWN, WM_SYSKEYDOWN, WS_BORDER, WS_POPUP, WS_VISIBLE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use super::settings::{self as window, *};
 use super::*;
 use crate::config::Config;
+use crate::flight::Flight;
 use crate::hotkey::{Action, Hotkey, Key, Style};
 use crate::indicator::Phase;
 
@@ -455,23 +459,47 @@ fn typing_inserts_text_without_touching_clipboard() {
     assert_eq!(clipboard::read_text(owner).as_deref(), Some("untouched"));
 }
 
+/// The hook with `right_ctrl` as the hotkey and `ctrl+alt+c` to copy, and what it reports.
+fn started_hook(flight: Arc<Flight>) -> (hook::Hook, Receiver<Command>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let machine = Machine::new(Hotkey::parse("right_ctrl").unwrap(), Key::Space, Key::Escape)
+        .with_copy(Some(Hotkey::parse("ctrl+alt+c").unwrap()))
+        .with_flight(flight);
+    (hook::start(machine, tx).unwrap(), rx)
+}
+
+/// The next action the hook reports. This thread pumps no messages meanwhile, like a main thread
+/// that is busy: the hook must not need it.
+fn next_action(commands: &Receiver<Command>) -> Option<Action> {
+    match commands.recv_timeout(Duration::from_secs(2)) {
+        Ok(Command::Hotkey(action)) => Some(action),
+        _ => None,
+    }
+}
+
+/// Presses and releases the hotkey for `ms`; returns what the hook made of it.
+fn tap_hotkey(commands: &Receiver<Command>, ms: u64) -> Vec<Action> {
+    press(&[key_event(VK_RCONTROL, false)]);
+    let mut actions = Vec::from_iter(next_action(commands));
+    std::thread::sleep(Duration::from_millis(ms));
+    press(&[key_event(VK_RCONTROL, true)]);
+    actions.extend(next_action(commands));
+    std::thread::sleep(Duration::from_millis(50));
+    actions.extend(commands.try_iter().filter_map(|c| match c {
+        Command::Hotkey(action) => Some(action),
+        _ => None,
+    }));
+    actions
+}
+
+const TAP: [Action; 2] = [Action::Start(Style::Plain), Action::Stop];
+
 #[test]
 fn keyboard_hook_drives_hotkey_actions() {
     let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
     let _watchdog = Watchdog::new("keyboard_hook");
-    let (tx, rx) = crossbeam_channel::unbounded();
-    let machine = Machine::new(Hotkey::parse("right_ctrl").unwrap(), Key::Space, Key::Escape);
-    let _hook = hook::install(machine, tx).unwrap();
-    let next = || {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            pump_for(Duration::from_millis(10));
-            if let Ok(Command::Hotkey(action)) = rx.try_recv() {
-                return Some(action);
-            }
-        }
-        None
-    };
+    let (_hook, rx) = started_hook(Arc::default());
+    let next = || next_action(&rx);
 
     if !press(&[key_event(VK_RCONTROL, false)]) {
         eprintln!("SKIPPED: input injection unavailable");
@@ -488,12 +516,117 @@ fn keyboard_hook_drives_hotkey_actions() {
     press(&[key_event(VK_SPACE, false), key_event(VK_SPACE, true)]);
     assert_eq!(next(), Some(Action::LockHandsFree));
     press(&[key_event(VK_RCONTROL, true)]);
-    pump_for(Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(100));
     assert!(rx.try_recv().is_err(), "releasing in hands-free mode keeps recording");
+
+    // The app ends that dictation by itself (`Ui::reset_hotkey`): the next press starts anew.
+    hook::reset();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(tap_hotkey(&rx, 100), TAP);
+}
+
+#[test]
+fn keyboard_hook_is_renewed_and_removed() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("keyboard_hook_renewed");
+    let (hook, rx) = started_hook(Arc::default());
+    let _returns = session::Returns::watch(create_message_window().unwrap());
+    if tap_hotkey(&rx, 50) != TAP {
+        eprintln!("SKIPPED: hook received no events (no interactive desktop)");
+        return;
+    }
+
+    step("unlocking the session installs a new hook");
+    let installed = || hook::INSTALLED.load(Ordering::SeqCst);
+    let before = installed();
+    let window = create_message_window().unwrap();
+    unsafe { SendMessageW(window, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0) };
+    unsafe { SendMessageW(window, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK as usize, 0) };
+    pump_until("the new hook", || installed() == before + 1);
+    assert_eq!(tap_hotkey(&rx, 50), TAP, "each key counts once: the old hook is gone");
+
+    step("also in the middle of a dictation");
     press(&[key_event(VK_RCONTROL, false)]);
-    assert_eq!(next(), Some(Action::Stop));
+    assert_eq!(next_action(&rx), Some(TAP[0]));
+    hook::reinstall();
+    pump_until("the new hook", || installed() == before + 2);
     press(&[key_event(VK_RCONTROL, true)]);
-    pump_for(Duration::from_millis(50));
+    assert_eq!(next_action(&rx), Some(Action::Stop));
+
+    step("quitting removes it");
+    let started = Instant::now();
+    drop(hook);
+    assert!(started.elapsed() < Duration::from_secs(1), "its thread ends at once");
+    press(&[key_event(VK_RCONTROL, false), key_event(VK_RCONTROL, true)]);
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "nobody listens any more");
+    hook::reinstall(); // nobody there: must not do anything
+    let (_hook, rx) = started_hook(Arc::default());
+    assert_eq!(tap_hotkey(&rx, 50), TAP, "and it can be started again");
+}
+
+/// Presses and releases `keys` with `held` down; returns how often `vk` got to the focused window.
+fn arrivals(vk: u16, held: &[u16]) -> usize {
+    let down: Vec<INPUT> = held.iter().chain([&vk]).map(|&k| key_event(k, false)).collect();
+    let up: Vec<INPUT> = [&vk].into_iter().chain(held.iter().rev()).map(|&k| key_event(k, true)).collect();
+    press(&down);
+    press(&up);
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut arrived = 0;
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while Instant::now() < deadline {
+        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            let pressed = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+            arrived += usize::from(pressed && msg.wParam == usize::from(vk));
+            unsafe { DispatchMessageW(&msg) };
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    arrived
+}
+
+#[test]
+fn esc_and_the_copy_hotkey_are_hidden_only_when_they_did_something() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let _watchdog = Watchdog::new("esc_and_copy");
+    let flight = Arc::new(Flight::default());
+    let (_hook, rx) = started_hook(flight.clone());
+    let Some(edit) = focused_edit() else {
+        eprintln!("SKIPPED: no interactive desktop");
+        return;
+    };
+    if arrivals(VK_ESCAPE, &[]) != 1 {
+        eprintln!("SKIPPED: key presses don't arrive");
+        return;
+    }
+    assert!(rx.try_recv().is_err(), "nothing to cancel: the app's Esc");
+
+    step("a text is on its way");
+    flight.takes_off(1);
+    assert_eq!(arrivals(VK_ESCAPE, &[]), 0, "ours");
+    assert_eq!(next_action(&rx), Some(Action::CancelPending));
+    assert!(!flight.land(1), "it will not be inserted");
+    assert_eq!(arrivals(VK_ESCAPE, &[]), 1, "the app's again");
+
+    step("it is in already");
+    flight.takes_off(2);
+    assert!(flight.land(2));
+    assert_eq!(arrivals(VK_ESCAPE, &[]), 1);
+    assert!(rx.try_recv().is_err());
+
+    step("copy the last dictation");
+    assert_eq!(arrivals(VK_C, &[VK_LCONTROL, VK_LMENU]), 0);
+    assert_eq!(next_action(&rx), Some(Action::CopyLast));
+    assert!(wait_until(|| !hotkey_held(&Hotkey::parse("ctrl").unwrap())), "no modifier is stuck");
+    assert!(!hotkey_held(&Hotkey::parse("alt").unwrap()));
+    unsafe { DestroyWindow(edit) };
+}
+
+fn wait_until(done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !done() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    done()
 }
 
 #[test]

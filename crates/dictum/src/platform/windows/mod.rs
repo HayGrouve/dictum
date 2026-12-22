@@ -1,5 +1,5 @@
 //! Windows integration: hidden message window + tray icon on the main thread, a low-level
-//! keyboard hook for the hotkey, clipboard/SendInput text insertion and PlaySound cues.
+//! keyboard hook on its own for the hotkey, clipboard/SendInput text insertion and PlaySound cues.
 
 mod autostart;
 mod clipboard;
@@ -7,6 +7,7 @@ mod hook;
 mod indicator;
 mod input;
 mod keys;
+mod session;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -30,7 +31,7 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, PostMessageW,
     PostQuitMessage, RegisterClassW, SW_SHOWNORMAL, TranslateMessage, WM_APP, WM_DESTROYCLIPBOARD,
-    WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW,
+    WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_WTSSESSION_CHANGE, WNDCLASSW,
 };
 
 pub use input::wait_for_modifiers_released;
@@ -45,8 +46,7 @@ use crate::paths::Paths;
 use crate::ui::{Cue, Status};
 
 const WM_STATUS: u32 = WM_APP + 1;
-const WM_RESET_HOTKEY: u32 = WM_APP + 2;
-const WM_RESTART: u32 = WM_APP + 3;
+const WM_RESTART: u32 = WM_APP + 2;
 
 /// Handle to the UI owned by the main thread; cheap to clone and usable from any thread.
 #[derive(Clone)]
@@ -105,7 +105,7 @@ impl Ui {
 
     /// Tells the hotkey state machine that the app ended the dictation by itself.
     pub fn reset_hotkey(&self) {
-        unsafe { PostMessageW(self.hwnd(), WM_RESET_HOTKEY, 0, 0) };
+        hook::reset();
     }
 
     /// Quits and starts Dictum again, like tray → Restart.
@@ -246,8 +246,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             });
             0
         }
-        WM_RESET_HOTKEY => {
-            hook::reset();
+        WM_WTSSESSION_CHANGE => {
+            session::session_changed(wparam);
             0
         }
         WM_RENDERFORMAT => {
@@ -266,8 +266,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     }
 }
 
-/// Opens a file with its default app. Runs off the main thread: the keyboard hook lives there and
-/// Windows drops hooks that stop responding, while ShellExecute can block for a while.
+/// Opens a file with its default app, off the main thread: ShellExecute can block for a while, and
+/// with it the tray, the indicator and the clipboard.
 fn open(path: &Path) {
     let path = path.to_path_buf();
     std::thread::spawn(move || open_blocking(&path));
@@ -304,7 +304,8 @@ pub fn run(ui: &Ui, bindings: Bindings, commands: Sender<Command>, paths: &Paths
     let machine = Machine::new(bindings.hotkey, bindings.hands_free, bindings.cancel)
         .with_polish(bindings.polish)
         .with_copy(bindings.copy_last);
-    let _hook = hook::install(machine, commands.clone())?;
+    let _hook = hook::start(machine, commands.clone())?;
+    let _returns = session::Returns::watch(ui.hwnd());
 
     let status_item = MenuItem::new("Starting…", false, None);
     let settings_item = MenuItem::new("Settings…", true, None);
