@@ -70,6 +70,10 @@ pub struct Release {
 struct ApiRelease {
     tag_name: String,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     body: Option<String>,
     assets: Vec<ApiAsset>,
 }
@@ -87,6 +91,7 @@ fn parse_release(json: &[u8]) -> Result<Release> {
     let api: ApiRelease = serde_json::from_slice(json).context("unexpected response from GitHub")?;
     let version = Version::parse(&api.tag_name)
         .with_context(|| format!("release tag {:?} is not a version", api.tag_name))?;
+    ensure!(!api.draft && !api.prerelease, "release {} is not final", api.tag_name);
     let asset = api
         .assets
         .into_iter()
@@ -393,6 +398,22 @@ mod tests {
         assert!(Version(1, 0, 0) > Version(0, 99, 0));
         assert_eq!(Version(0, 2, 0).to_string(), "0.2.0");
         assert!(Version::parse(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    /// The copy of the speech model is a release of the same repository. GitHub doesn't call a
+    /// prerelease the latest one; if it did, it would still not pass for a version.
+    #[test]
+    fn the_model_release_is_never_an_update() {
+        assert_eq!(Version::parse("models-parakeet-tdt-0.6b-v3"), None);
+        let json = release_json("sha256:ab");
+        assert!(parse_release(json.as_bytes()).is_ok());
+        for other in [
+            json.replace("v0.3.0", "models-parakeet-tdt-0.6b-v3"),
+            json.replace("\"body\"", "\"prerelease\": true, \"body\""),
+            json.replace("\"body\"", "\"draft\": true, \"body\""),
+        ] {
+            assert!(parse_release(other.as_bytes()).is_err(), "{other}");
+        }
     }
 
     fn release_json(digest: &str) -> String {

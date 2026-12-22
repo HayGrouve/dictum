@@ -99,7 +99,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
       - run: cargo clippy --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
 
-  # The other jobs keep the model in a cache, so only this one notices a dead download link.
+  # The other jobs keep the model in a cache, so only this one notices a dead download link. That
+  # is a warning while the file can still be had elsewhere, and a failure otherwise.
   model-links:
     name: Model downloads resolve
     runs-on: ubuntu-latest
@@ -367,5 +368,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # Notes since the last version: the copy of the speech model is a (pre)release too.
+          previous=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName || true)
           gh release create "$TAG" dictum-windows-x64.zip dictum-macos-arm64.zip \
-            --repo "$GITHUB_REPOSITORY" --title "Dictum $TAG" --generate-notes
+            --repo "$GITHUB_REPOSITORY" --title "Dictum $TAG" --generate-notes \
+            ${previous:+--notes-start-tag "$previous"}

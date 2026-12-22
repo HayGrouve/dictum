@@ -25,6 +25,8 @@ pub struct ModelSpec {
     /// Directory name under the models folder.
     pub id: &'static str,
     pub base_url: &'static str,
+    /// Where the same files are kept in case `base_url` fails.
+    pub mirror_url: Option<&'static str>,
     pub files: &'static [ModelFile],
 }
 
@@ -32,10 +34,11 @@ pub struct ModelSpec {
 /// paired with the full-precision FP32 decoder/joint for noticeably lower WER on spontaneous
 /// and accented speech. Pinned to an exact repository revision so checksums never drift; a
 /// revision can disappear when the repository's history is rewritten, so CI checks that every URL
-/// still resolves (`manifest_urls_resolve`).
+/// still resolves (`manifest_urls_resolve`), and there is a copy among this project's releases.
 pub const PARAKEET_TDT_V3_INT8: ModelSpec = ModelSpec {
     id: "parakeet-tdt-0.6b-v3-int8",
     base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/676e7dfc730a954fba4463b3c03611ab513fa273",
+    mirror_url: Some("https://github.com/HayGrouve/dictum/releases/download/models-parakeet-tdt-0.6b-v3"),
     files: &[
         ModelFile {
             name: "vocab.txt",
@@ -60,6 +63,7 @@ pub const PARAKEET_TDT_V3_INT8: ModelSpec = ModelSpec {
 pub const PARAKEET_TDT_V2_INT8: ModelSpec = ModelSpec {
     id: "parakeet-tdt-0.6b-v2-int8",
     base_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/5ac8d5d6b28c87dea37b33896e08e89bf2d352cb",
+    mirror_url: None,
     files: &[
         ModelFile {
             name: "vocab.txt",
@@ -86,6 +90,12 @@ impl ModelSpec {
 
     pub fn total_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
+    }
+
+    /// Where to get `file`, the first choice first.
+    fn urls(&self, file: &ModelFile) -> Vec<String> {
+        let bases = [Some(self.base_url), self.mirror_url];
+        bases.into_iter().flatten().map(|base| format!("{base}/{}", file.name)).collect()
     }
 
     /// Cheap presence check (sizes only); content was verified when it was downloaded.
@@ -116,8 +126,7 @@ impl ModelSpec {
                 progress(done, total);
                 continue;
             }
-            let url = format!("{}/{}", self.base_url, file.name);
-            download_file(&agent, &url, &target, file, cancel, |n| progress(done + n, total))
+            download_from(&agent, &self.urls(file), &target, file, cancel, |n| progress(done + n, total))
                 .with_context(|| format!("failed to download {}", file.name))?;
             done += file.size;
         }
@@ -160,10 +169,10 @@ impl DownloadProblem {
 impl fmt::Display for DownloadProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Unreachable => "no connection to huggingface.co; check your internet connection",
+            Self::Unreachable => "the server can't be reached; check your internet connection",
             Self::Interrupted => "the connection broke off; the download will continue where it stopped",
-            Self::Server(status) => return write!(f, "huggingface.co answered with an error ({status})"),
-            Self::Connection => "no secure connection to huggingface.co",
+            Self::Server(status) => return write!(f, "the server answered with an error ({status})"),
+            Self::Connection => "no secure connection to the server",
             Self::DiskFull => "the disk is full",
             Self::Disk => "its folder can't be written to",
             Self::Damaged => "the downloaded file was damaged, so it has to start over",
@@ -214,6 +223,34 @@ impl DownloadProblem {
 fn disk(error: io::Error) -> anyhow::Error {
     let problem = DownloadProblem::of_disk(&error);
     anyhow::Error::new(error).context(problem)
+}
+
+/// Downloads `file` from the first of `urls` that delivers it. The content is the same everywhere
+/// (its hash is checked), so what arrived from one is continued from the next.
+fn download_from(
+    agent: &ureq::Agent,
+    urls: &[String],
+    target: &Path,
+    file: &ModelFile,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64),
+) -> Result<()> {
+    let mut urls = urls.iter().peekable();
+    while let Some(url) = urls.next() {
+        let Err(error) = download_file(agent, url, target, file, cancel, &mut progress) else {
+            return Ok(());
+        };
+        // Another source is no help if it was cancelled or the disk is the problem.
+        let elsewhere = match error.downcast_ref() {
+            None | Some(DownloadProblem::DiskFull | DownloadProblem::Disk) => false,
+            Some(_) => true,
+        };
+        match urls.peek() {
+            Some(next) if elsewhere => log::warn!("{url}: {error:#}; trying {next}"),
+            _ => return Err(error.context(format!("from {url}"))),
+        }
+    }
+    bail!("{} has no source", file.name)
 }
 
 fn download_file(
@@ -427,6 +464,9 @@ mod tests {
     fn manifest_is_consistent() {
         for spec in [&PARAKEET_TDT_V3_INT8, &PARAKEET_TDT_V2_INT8] {
             assert!(spec.total_size() > 600_000_000);
+            let vocab = spec.urls(&spec.files[0]);
+            assert!(vocab.iter().all(|url| url.starts_with("https://") && url.ends_with("/vocab.txt")));
+            assert!(vocab[0].starts_with("https://huggingface.co/"), "the mirror is only a fallback");
             for f in spec.files {
                 assert_eq!(f.sha256.len(), 64, "{}", f.name);
                 assert!(f.sha256.chars().all(|c| c.is_ascii_hexdigit()));
@@ -444,32 +484,41 @@ mod tests {
         assert_eq!(hex(&[0x00, 0xab, 0xff]), "00abff");
     }
 
-    /// Every file is still where the manifest says, with the size (and, for the big ones, the
-    /// SHA-256) it says. CI caches the model, so nothing else there would notice a dead URL.
+    /// Every file can still be downloaded, with the size the manifest says (and on Hugging Face,
+    /// for the big ones, the SHA-256). CI caches the model, so nothing else there would notice.
+    /// A dead URL is only a warning while the file has another one that works.
     #[test]
     #[ignore = "asks Hugging Face about every model file"]
     fn manifest_urls_resolve() {
-        let mut problems = Vec::new();
+        let mut missing = Vec::new();
         for spec in [&PARAKEET_TDT_V3_INT8, &PARAKEET_TDT_V2_INT8] {
             for file in spec.files {
-                let url = format!("{}/{}", spec.base_url, file.name);
-                let mut result = head(&url, file);
-                for attempt in 1..3 {
-                    if result.is_err() {
-                        std::thread::sleep(Duration::from_secs(5 * attempt));
-                        result = head(&url, file);
+                let mut works = false;
+                for url in spec.urls(file) {
+                    let check = if url.starts_with(spec.base_url) { check_hugging_face } else { check_size };
+                    let mut result = check(&url, file);
+                    for attempt in 1..3 {
+                        if result.is_err() {
+                            std::thread::sleep(Duration::from_secs(5 * attempt));
+                            result = check(&url, file);
+                        }
                     }
+                    match &result {
+                        Ok(()) => println!("ok: {url} ({} bytes)", file.size),
+                        // GitHub shows such a line as a warning on the run.
+                        Err(e) => println!("\n::warning title=Dead model link::{url}: {e}"),
+                    }
+                    works |= result.is_ok();
                 }
-                match result {
-                    Ok(()) => println!("ok: {url} ({} bytes)", file.size),
-                    Err(e) => problems.push(format!("{url}: {e}")),
+                if !works {
+                    missing.push(format!("{} of {}", file.name, spec.id));
                 }
             }
         }
-        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        assert!(missing.is_empty(), "nowhere to get {}", missing.join(", "));
     }
 
-    fn head(url: &str, file: &ModelFile) -> Result<(), String> {
+    fn check_hugging_face(url: &str, file: &ModelFile) -> Result<(), String> {
         // The first answer (a redirect to the storage) names the size and the content's hash.
         let response = agent()
             .head(url)
@@ -491,6 +540,10 @@ mod tests {
             return Err(format!("sha256 {etag}, expected {}", file.sha256));
         }
         // And the storage has it.
+        check_size(url, file)
+    }
+
+    fn check_size(url: &str, file: &ModelFile) -> Result<(), String> {
         let response = agent().head(url).call().map_err(|e| e.to_string())?;
         let length = response.headers().get("content-length").and_then(|v| v.to_str().ok());
         if length != Some(file.size.to_string().as_str()) {
@@ -601,6 +654,59 @@ mod tests {
         assert_eq!(error.downcast_ref(), Some(&DownloadProblem::Interrupted));
         assert_eq!(fs::read(dir.0.join("sample.bin.part")).unwrap(), &CONTENT[..4], "resumable");
         server.join().unwrap();
+    }
+
+    fn fetch_from(urls: &[String], dir: &TempDir) -> Result<Vec<u8>> {
+        let target = dir.0.join("sample.bin");
+        let agent = agent_with(Duration::from_millis(300));
+        download_from(&agent, urls, &target, &sample(), &AtomicBool::new(false), |_| {})?;
+        Ok(fs::read(&target)?)
+    }
+
+    #[test]
+    fn the_mirror_takes_over_when_the_first_source_fails() {
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let gone = format!("http://{gone}/sample.bin");
+        let whole = || vec![answer("200 OK", 10, CONTENT)];
+        for (name, first) in [
+            ("404", answer("404 Not Found", 0, b"")),
+            ("503", answer("503 Service Unavailable", 0, b"")),
+            ("damaged", answer("200 OK", 10, b"9876543210")),
+        ] {
+            let dir = TempDir::new(&format!("mirror-{name}"));
+            let (url, first) = server(vec![first], Duration::ZERO);
+            let (mirror, second) = server(whole(), Duration::ZERO);
+            assert_eq!(fetch_from(&[url, mirror], &dir).unwrap(), CONTENT, "{name}");
+            first.join().unwrap();
+            assert!(!second.join().unwrap()[0].contains("range:"), "{name}: from the beginning");
+        }
+        let dir = TempDir::new("mirror-unreachable");
+        let (mirror, second) = server(whole(), Duration::ZERO);
+        assert_eq!(fetch_from(&[gone.clone(), mirror], &dir).unwrap(), CONTENT);
+        second.join().unwrap();
+
+        // A stall: the mirror sends only the rest.
+        let dir = TempDir::new("mirror-stall");
+        let (url, first) = server(vec![answer("200 OK", 10, &CONTENT[..4])], Duration::from_millis(900));
+        let (mirror, second) = server(vec![answer("206 Partial Content", 6, &CONTENT[4..])], Duration::ZERO);
+        assert_eq!(fetch_from(&[url, mirror], &dir).unwrap(), CONTENT);
+        first.join().unwrap();
+        assert!(second.join().unwrap()[0].contains("range: bytes=4-"));
+
+        // Not asked while the first works, nor when the disk is the problem.
+        let dir = TempDir::new("mirror-unused");
+        let (url, first) = server(whole(), Duration::ZERO);
+        assert_eq!(fetch_from(&[url, gone.clone()], &dir).unwrap(), CONTENT);
+        first.join().unwrap();
+        let (url, first) = server(whole(), Duration::ZERO);
+        fs::remove_dir_all(&dir.0).unwrap();
+        let error = fetch_from(&[url, gone.clone()], &dir).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&DownloadProblem::Disk));
+        first.join().unwrap();
+        // Both fail: the error still says why.
+        let dir = TempDir::new("mirror-both");
+        let error = fetch_from(&[gone.clone(), gone], &dir).unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&DownloadProblem::Unreachable));
     }
 
     #[test]

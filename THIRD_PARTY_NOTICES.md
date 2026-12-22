@@ -7,6 +7,9 @@
 Model card: <https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3>.
 Dictum downloads the ONNX export by Ilya Stupakov
 (<https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx>), int8-quantised, unmodified.
+If that fails, it downloads an unmodified copy of the same files, kept under the same licence in this
+project's release
+[`models-parakeet-tdt-0.6b-v3`](https://github.com/HayGrouve/dictum/releases/tag/models-parakeet-tdt-0.6b-v3).
 
 ## Voice activity detection model (bundled)
 
