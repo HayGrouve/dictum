@@ -19,7 +19,7 @@ crates/
 | `resample.rs` | Streaming Kaiser-windowed sinc resampler (polyphase table, exact integer positions) from the device rate to 16 kHz. |
 | `vocab.rs` | SentencePiece detokenisation. |
 | `text.rs` | Deterministic clean-up: filler removal and voice commands (English and Bulgarian; only sounds that are nothing else count as fillers, so not "mm" or "мм", which are millimetres), vocabulary spelling (terms written as listed, split/joined words and one-letter misses in long terms corrected), personal dictionary. `join_segments` drops the period the model puts at the end of a segment when the next one continues the sentence: a comma before "and"/"or" (what the model writes there in the uncut fixtures), nothing before "of", "to", "with", "which"… — unless the period belongs to an abbreviation, an initial or an ellipsis. It runs whatever the language, with these English word lists, so another language's word spelled the same (Polish "to", say) gets the same treatment. No LLM — microseconds, no network. |
-| `model.rs` | Pinned model manifest (sizes + SHA-256) and a resumable, verifying downloader. A partial file that already has its full size is judged by its hash, without a request (the server would answer 416). Also the HTTP agent the whole app uses: 20 s to connect, and a connection on which nothing moves for 30 s fails. ureq only limits whole phases, which would cut off a slow download, so a small `Transport` wrapper (`IdleLimit`) does this; there is no limit on the total time. A failed download carries a `DownloadProblem`, the cause in words for the user. |
+| `model.rs` | Pinned model manifest (sizes + SHA-256) and a resumable, verifying downloader. A partial file that already has its full size is judged by its hash, without a request (the server would answer 416). Also the HTTP agent the whole app uses: 20 s to connect, and a connection on which nothing moves for 30 s fails. ureq only limits whole phases, which would cut off a slow download, so a small `Transport` wrapper (`IdleLimit`) does this; there is no limit on the total time. A failed download carries a `DownloadProblem`, the cause in words for the user. The files come from Hugging Face; if that fails for any reason but the disk or a cancel, the default model's come from an unmodified copy in this repository's release `models-parakeet-tdt-0.6b-v3`, checked the same way and continuing the same partial file. That is a prerelease whose tag is no version, so `releases/latest` never returns it, and `update.rs` would refuse it. |
 
 Why Parakeet TDT on ONNX Runtime: best accuracy/speed trade-off for local dictation on CPUs
 (lower WER than Whisper large-v3 on the Open ASR leaderboard at a fraction of the compute), TDT
@@ -78,7 +78,10 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   earlier speculation doesn't mean more API calls) and `Finish` reuses it when nothing more was
   said. The output thread waits until `timeout_ms` after the release, then falls back to the
   plain text. `hotkey::Machine` tracks which hotkey started a dictation (`Style`); a longer
-  hotkey completed within 300 ms switches a fresh dictation to it. Once a polished dictation
+  hotkey completed within 300 ms switches a fresh dictation to it. In doubt it is a plain one, as
+  that must never reach the API by mistake: `Config::bindings` turns polishing off if its hotkey can
+  be the same keys as the plain one, or is part of it, and completing the plain hotkey while the
+  polish one is held (`right_ctrl`, then Win for `ctrl+win`) makes it plain at any time. Once a polished dictation
   has lasted 350 ms (so it isn't another shortcut), `Polisher::warm` opens the connection with
   a free `GET /v1/models`, at most every 10 s, so the first rewrite skips DNS, TCP and TLS.
 - **`audio.rs`** — cpal input stream opened once, then paused/resumed per dictation; follows
@@ -87,7 +90,8 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   failed, and returns to the preferred one when the default stands in for it. A stream that works is
   only closed once its replacement is open; a device that is listed but doesn't open
   is tried again after 10 s, one that opens but sends nothing after a minute (the default serves
-  meanwhile), then ever more rarely; pressing the hotkey tries whatever is left.
+  meanwhile; it is given up after one recording of a second or two shorter ones in a row without a
+  single chunk, silence being audio too), then ever more rarely; pressing the hotkey tries whatever is left.
 - **`watch.rs`** — judges one recording's audio: no audio for 2 s (5 s before the first, for slow
   Bluetooth headsets; 300 ms after an error from the system, as not every error is fatal) means the
   device is gone, and nothing above -70 dBFS for the first 3 s that it is muted. Losing the device
@@ -212,7 +216,7 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
 | --- | --- |
 | Decide what to run | The tag matches `Cargo.toml`. On a push to `main`, whether a pull request already passed with exactly these files (same Git tree, workflow included): then the three platform jobs are skipped. |
 | Format + clippy | For all three targets, from Linux. |
-| Model downloads resolve | Every URL in the manifest answers with the expected size and hash. The other jobs have the model cached, so they wouldn't notice a dead one. |
+| Model downloads resolve | Every model file can be downloaded: its URLs answer with the expected size (and Hugging Face's with the expected hash for the big files). A dead URL is a warning while the file's other one works, else a failure. The other jobs have the model cached, so they wouldn't notice. |
 | Dependency audit | `cargo deny check advisories`; exceptions, with reasons, go in `deny.toml`. |
 | Windows, macOS, Linux | Tests with the real model, and the packages. The latency test, which takes minutes, runs on Linux only. |
 | All checks passed | All of the above: the one check to require. |

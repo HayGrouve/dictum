@@ -47,7 +47,9 @@ from every app, so the hotkey doesn't work there.
 
 On first launch Dictum downloads the speech model (~725 MB, checksum-verified, resumable) to
 `%LOCALAPPDATA%\Dictum\models` on Windows or `~/Library/Application Support/Dictum/models` on
-macOS. A message on screen and the icon show progress, and then that Dictum is ready. If the
+macOS. It comes from Hugging Face or, if that fails, from a copy in
+[this repository's releases](https://github.com/HayGrouve/dictum/releases/tag/models-parakeet-tdt-0.6b-v3).
+A message on screen and the icon show progress, and then that Dictum is ready. If the
 download fails, the message says why (no connection, say, or a full disk); it is tried again and
 continues where it stopped.
 
@@ -88,8 +90,11 @@ not be inserted, with where to find it. They never take focus either. They also 
 first start or a lost text would look like Dictum doing nothing.
 
 If the microphone stops working while you speak, what you said until then is still inserted. With a
-chosen `microphone` that is unplugged or doesn't work, Dictum uses the system default, and goes back
-to yours later.
+chosen `microphone` that is unplugged or doesn't open, Dictum uses the system default, and goes back
+to yours later. One that opens but sends nothing at all, not even silence, only shows when you
+dictate: that dictation is lost, with a message, and the next one uses the system default (if you
+held the hotkey for less than a second, only after two in a row). Dictum tries yours again after a
+minute, then ever more rarely.
 
 An icon in the tray (Windows) or menu bar (macOS) shows the state (grey = ready, red =
 listening, violet with a white sparkle = listening for a polished prompt, amber = transcribing,
@@ -128,8 +133,13 @@ prompt (a sparkle instead of the red dot) and stays violet until the text arrive
 or takes longer than `timeout_ms`, the plain text is inserted with an error sound. Your
 `vocabulary` is passed along so its spellings survive. If you switch to another window before the
 polished text arrives, it is not typed there: a message says so, and *Copy last dictation* has the
-text. (Another tab or field in the same window isn't noticed.) A longer hotkey that contains the normal
-one (`fn+shift` with `fn`) works if you press the extra key within 300 ms.
+text. (Another tab or field in the same window isn't noticed.)
+
+A longer hotkey that contains the normal one (`fn+shift` with `fn`) works if you press the extra key
+within 300 ms. The other way round, or with two hotkeys that can be the same keys (`ctrl` and
+`right_ctrl`), polishing stays off, so that a normal dictation is never sent by mistake. For the same
+reason, if you hold the polish hotkey and then complete the normal one (`right_ctrl`, then Win for
+`ctrl+win`), it becomes a normal dictation and nothing more is sent.
 
 If polishing fails, the log (*Open log*) says why. Common causes: the key's ID (`apikey_…`)
 pasted instead of the key, a key that isn't scoped to a workspace (create it inside one), or no
@@ -150,7 +160,8 @@ documented (the settings window keeps your comments and formatting). Highlights:
 - `hotkey` — e.g. `"ctrl+win"` (Windows default), `"fn"` (macOS default), `"right_ctrl"`,
   `"right_alt"` / `"right_option"`, `"right_cmd"`, `"f13"`. Refused, with the reason: keys the
   system never passes on (`fn` on Windows), a plain letter or anything else that would go off while
-  you type, and a hotkey with the hands-free or cancel key in it. A file that already has one
+  you type, and a hotkey with the hands-free or cancel key in it. The order of the keys doesn't
+  matter. A file that already has one
   doesn't stop Dictum: a hotkey that works badly stays in use (*Settings…* says what is wrong with
   it), and one that can't work is replaced by the default, with a message on screen
 - `copy_last_hotkey` — copies the last dictation, like the menu does, e.g. `"ctrl+alt+c"`; off (empty)
