@@ -9,6 +9,48 @@ sends anything off the machine.
 Speech recognition runs entirely on your machine with NVIDIA's **Parakeet TDT 0.6B v3** (25
 languages, including English and Bulgarian, with punctuation and capitalisation).
 
+## Installing
+
+### Windows
+
+Download `dictum-windows-x64.zip` from the
+[latest release](https://github.com/HayGrouve/dictum/releases/latest), unzip it anywhere and
+run `dictum.exe`. The zip contains the exe plus the DLLs it needs (MSVC
+runtime, DirectML); nothing has to be installed.
+
+> **Smart App Control / SmartScreen:** builds are not code-signed yet. If Smart App Control is
+> on, Windows blocks unsigned apps outright; it can only be allowed by turning Smart App Control
+> off (Windows Security → App & browser control) or by signing the binary (e.g. Azure Trusted
+> Signing).
+
+Dictum cannot type into apps running as administrator unless it runs as administrator too
+(a Windows security boundary).
+
+### macOS (Apple Silicon)
+
+1. Download `dictum-macos-arm64.zip` from the
+   [latest release](https://github.com/HayGrouve/dictum/releases/latest), unzip it and drag
+   **Dictum.app** into **Applications**.
+2. Open it. Dictum is not notarized by Apple, so macOS blocks it the first time: in System
+   Settings → Privacy & Security, click **Open Anyway** next to the note about Dictum.
+3. Allow **Microphone**, **Accessibility** and **Input Monitoring** for Dictum, all in System
+   Settings → Privacy & Security. On macOS 27, Accessibility is called **Device Control and Data
+   Access**. Until both keyboard permissions are on, the menu bar icon stays red and its menu says
+   what is missing.
+4. In System Settings → Keyboard, set **Press 🌐 key to** to **Do Nothing**, so releasing Fn
+   doesn't open the emoji picker or Apple's dictation. Or pick another hotkey in *Settings…*.
+
+While a password field or Terminal's *Secure Keyboard Entry* is active, macOS hides keystrokes
+from every app, so the hotkey doesn't work there.
+
+### First start
+
+On first launch Dictum downloads the speech model (~725 MB, checksum-verified, resumable) to
+`%LOCALAPPDATA%\Dictum\models` on Windows or `~/Library/Application Support/Dictum/models` on
+macOS. A message on screen and the icon show progress, and then that Dictum is ready. If the
+download fails, the message says why (no connection, say, or a full disk); it is tried again and
+continues where it stopped.
+
 ## Using it
 
 | Do this | To |
@@ -21,6 +63,39 @@ languages, including English and Bulgarian, with punctuation and capitalisation)
 The hotkey is **Ctrl+Win** on Windows and **Fn** (🌐) on macOS; *Settings…* changes it.
 An optional second hotkey dictates polished prompts (see below). Esc goes to your app as usual
 whenever there is no dictation to discard.
+
+## What you see
+
+While you dictate, a small bar at the bottom of the screen shows that Dictum is listening, with
+live levels from your microphone. In hands-free mode its red dot becomes a stop square, and it
+turns amber if transcription takes a moment. With the polish hotkey it is violet instead, with a
+sparkle (or a violet stop square), and stays violet, the sparkle twinkling, while Claude
+rewrites the text; if polishing isn't set up (no API key), it stays red, as the plain text is
+what gets inserted. It never takes focus and clicks pass through it. Turn it off with
+`indicator = false` or in *Settings…*.
+
+Above the bar, a caption shows the words recognised so far, updated each time you pause briefly
+(new words fade in; earlier ones can still change as more context comes in). It shows the last
+two lines and stays until the text is in. The text itself still goes into the app only when you
+finish, so nothing in the app changes under you. Turn the caption off with
+`live_preview = false`.
+
+Short messages appear in the same place when there is something to know: the progress of the first
+download and "Ready. Hold Ctrl+Win and speak." after it, that the model is still loading if you
+press the hotkey too early, no sound from the microphone (muted or unplugged), and text that could
+not be inserted, with where to find it. They never take focus either. They also show with
+`indicator = false`, which only turns off what you see during a normal dictation: without them, a
+first start or a lost text would look like Dictum doing nothing.
+
+If the microphone stops working while you speak, what you said until then is still inserted. With a
+chosen `microphone` unplugged, Dictum uses the system default and goes back once yours returns.
+
+An icon in the tray (Windows) or menu bar (macOS) shows the state (grey = ready, red =
+listening, violet with a white sparkle = listening for a polished prompt, amber = transcribing,
+amber with a violet sparkle = finishing a polished prompt, blue = loading, dark red with "!" =
+something is wrong; the tooltip says what) and its menu has *Copy last dictation*, *Settings…*,
+*Open log*, *Start with Windows* / *Start at login*, *Check for updates*, *Restart* and *Quit*.
+Short sounds mark start/stop (can be turned off).
 
 ## Polished prompts (optional)
 
@@ -59,48 +134,13 @@ If polishing fails, the log (*Open log*) says why. Common causes: the key's ID (
 pasted instead of the key, a key that isn't scoped to a workspace (create it inside one), or no
 API credits on the account (API usage is billed separately from a Claude subscription).
 
-While you dictate, a small bar at the bottom of the screen shows that Dictum is listening, with
-live levels from your microphone. In hands-free mode its red dot becomes a stop square, and it
-turns amber if transcription takes a moment. With the polish hotkey it is violet instead, with a
-sparkle (or a violet stop square), and stays violet, the sparkle twinkling, while Claude
-rewrites the text; if polishing isn't set up (no API key), it stays red, as the plain text is
-what gets inserted. It never takes focus and clicks pass through it. Turn it off with
-`indicator = false` or in *Settings…*.
-
-Above the bar, a caption shows the words recognised so far, updated each time you pause briefly
-(new words fade in; earlier ones can still change as more context comes in). It shows the last
-two lines and stays until the text is in. The text itself still goes into the app only when you
-finish, so nothing in the app changes under you. Turn the caption off with
-`live_preview = false`.
-
-Short messages appear in the same place when there is something to know: the progress of the first
-download and "Ready. Hold Ctrl+Win and speak." after it, that the model is still loading if you
-press the hotkey too early, no sound from the microphone (muted or unplugged), and text that could
-not be inserted, with where to find it. They never take focus either. They also show with
-`indicator = false`, which only turns off what you see during a normal dictation: without them, a
-first start or a lost text would look like Dictum doing nothing.
-
-If the microphone stops working while you speak, what you said until then is still inserted. With a
-chosen `microphone` unplugged, Dictum uses the system default and goes back once yours returns.
-
-An icon in the tray (Windows) or menu bar (macOS) shows the state (grey = ready, red =
-listening, violet with a white sparkle = listening for a polished prompt, amber = transcribing,
-amber with a violet sparkle = finishing a polished prompt, blue = loading, dark red with "!" =
-something is wrong; the tooltip says what) and its menu has *Copy last dictation*, *Settings…*,
-*Open log*, *Start with Windows* / *Start at login*, *Check for updates*, *Restart* and *Quit*.
-Short sounds mark start/stop (can be turned off).
-
-On first launch Dictum downloads the speech model (~725 MB, checksum-verified, resumable) to
-`%LOCALAPPDATA%\Dictum\models` on Windows or `~/Library/Application Support/Dictum/models` on
-macOS; a message on screen and the icon show progress. If the connection stalls, it is tried again
-and continues where it stopped.
-
 ## Settings
 
 *Settings…* opens a window with the settings you're likely to change: hotkey, microphone, the
 on-screen indicator, sounds, starting with the computer, how text is inserted, filler-word and
 stutter removal, voice commands, trailing space, the hotkey and API key for polished prompts,
-vocabulary and replacements, plus a reminder of the controls above. *Save* writes them to the config file and restarts Dictum to apply them.
+vocabulary and replacements, plus a reminder of the controls above. *Save* writes them to the config
+file and restarts Dictum to apply them.
 
 Everything is stored in `config.toml` (`%APPDATA%\Dictum` on Windows,
 `~/Library/Application Support/Dictum` on macOS), created on first run with every option
@@ -110,13 +150,14 @@ documented (the settings window keeps your comments and formatting). Highlights:
   `"right_alt"` / `"right_option"`, `"right_cmd"`, `"f13"`. Refused, with the reason: keys the
   system never passes on (`fn` on Windows), a plain letter or anything else that would go off while
   you type, and a hotkey with the hands-free or cancel key in it. A file that already has one
-  doesn't stop Dictum: it keeps a hotkey that works, uses the default for one that can't, and says so
+  doesn't stop Dictum: a hotkey that works badly stays in use (*Settings…* says what is wrong with
+  it), and one that can't work is replaced by the default, with a message on screen
 - `copy_last_hotkey` — copies the last dictation, like the menu does, e.g. `"ctrl+alt+c"`; off (empty)
   by default
 - `insert_method` — `"paste"` (default; restores your clipboard afterwards and keeps dictated
   text out of clipboard history) or `"type"` (never touches the clipboard)
 - `remove_fillers` ("um", "uh", „ъм“, „ъъ“, „ммм“; never words like „ами“ or „значи“),
-  `voice_commands` ("new line" / "new paragraph", „нов ред“ / „нов абзац“), `trailing_space`
+  `voice_commands` ("new line" / "new paragraph", „нов ред“ / „нов абзац“; off by default), `trailing_space`
 - `remove_stutters` — "I I I want to" → "I want to", "w- want" → "want"; words people double on
   purpose ("had had", "very very") are kept
 - `hands_free_key`, `cancel_key` — `"space"` and `"escape"` by default
@@ -182,38 +223,6 @@ the app or touches disk, and is dropped once the paste is done or the dictation 
 The API key is stored as plain text in `config.toml`, in your own user folder. On macOS a new file
 is readable only by you, and saving keeps whatever permissions the file has. Error messages about the file name the
 line and the setting, never what is written there.
-
-## Installing
-
-### Windows
-
-Download `dictum-windows-x64.zip` from the latest release (or the latest CI run's artifacts),
-unzip it anywhere and run `dictum.exe`. The zip contains the exe plus the DLLs it needs (MSVC
-runtime, DirectML); nothing has to be installed.
-
-> **Smart App Control / SmartScreen:** builds are not code-signed yet. If Smart App Control is
-> on, Windows blocks unsigned apps outright; it can only be allowed by turning Smart App Control
-> off (Windows Security → App & browser control) or by signing the binary (e.g. Azure Trusted
-> Signing).
-
-Dictum cannot type into apps running as administrator unless it runs as administrator too
-(a Windows security boundary).
-
-### macOS (Apple Silicon)
-
-1. Download `dictum-macos-arm64.zip` from the latest release, unzip it and drag **Dictum.app**
-   into **Applications**.
-2. Open it. Dictum is not notarized by Apple, so macOS blocks it the first time: in System
-   Settings → Privacy & Security, click **Open Anyway** next to the note about Dictum.
-3. Allow **Microphone**, **Accessibility** and **Input Monitoring** for Dictum, all in System
-   Settings → Privacy & Security. On macOS 27, Accessibility is called **Device Control and Data
-   Access**. Until both keyboard permissions are on, the menu bar icon stays red and its menu says
-   what is missing.
-4. In System Settings → Keyboard, set **Press 🌐 key to** to **Do Nothing**, so releasing Fn
-   doesn't open the emoji picker or Apple's dictation. Or pick another hotkey in *Settings…*.
-
-While a password field or Terminal's *Secure Keyboard Entry* is active, macOS hides keystrokes
-from every app, so the hotkey doesn't work there.
 
 ## Updating
 

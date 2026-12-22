@@ -19,7 +19,7 @@ crates/
 | `resample.rs` | Streaming Kaiser-windowed sinc resampler (polyphase table, exact integer positions) from the device rate to 16 kHz. |
 | `vocab.rs` | SentencePiece detokenisation. |
 | `text.rs` | Deterministic clean-up: filler removal and voice commands (English and Bulgarian; only sounds that are nothing else count as fillers, so not "mm" or "мм", which are millimetres), vocabulary spelling (terms written as listed, split/joined words and one-letter misses in long terms corrected), personal dictionary. `join_segments` drops the period the model puts at the end of a segment when the next one continues the sentence: a comma before "and"/"or" (what the model writes there in the uncut fixtures), nothing before "of", "to", "with", "which"… — unless the period belongs to an abbreviation, an initial or an ellipsis. It runs whatever the language, with these English word lists, so another language's word spelled the same (Polish "to", say) gets the same treatment. No LLM — microseconds, no network. |
-| `model.rs` | Pinned model manifest (sizes + SHA-256) and a resumable, verifying downloader. A partial file that already has its full size is judged by its hash, without a request (the server would answer 416). Also the HTTP agent the whole app uses: 20 s to connect, and a connection on which nothing moves for 30 s fails. ureq only limits whole phases, which would cut off a slow download, so a small `Transport` wrapper (`IdleLimit`) does this; there is no limit on the total time. |
+| `model.rs` | Pinned model manifest (sizes + SHA-256) and a resumable, verifying downloader. A partial file that already has its full size is judged by its hash, without a request (the server would answer 416). Also the HTTP agent the whole app uses: 20 s to connect, and a connection on which nothing moves for 30 s fails. ureq only limits whole phases, which would cut off a slow download, so a small `Transport` wrapper (`IdleLimit`) does this; there is no limit on the total time. A failed download carries a `DownloadProblem`, the cause in words for the user. |
 
 Why Parakeet TDT on ONNX Runtime: best accuracy/speed trade-off for local dictation on CPUs
 (lower WER than Whisper large-v3 on the Open ASR leaderboard at a fraction of the compute), TDT
@@ -38,8 +38,10 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
 - **`hotkey.rs`** — platform-independent state machine: hold-to-talk, hands-free lock, cancel,
   "this was another shortcut" (another key within 300 ms → abort), resync after missed key-ups.
   `Hotkey::refusal` says why a hotkey shouldn't be used, per system, and whether it fires all the
-  same. Settings refuses to save such a one. `Config::bindings` never fails: a file that already
-  has one keeps it if it fires, else gets the default, with the reason on screen and in the tray.
+  same. Settings refuses to pick such a one, but not to save other changes while the file has it.
+  `Config::bindings` never fails: a file that has a hotkey that fires, if badly, keeps it (only the
+  log and the settings window's "Controls" say what is wrong); for one that can't, the default
+  takes over, with the reason on screen and in the tray.
 - **`flight.rs`** — which stopped dictations Esc can still cancel. The hook must decide at once
   whether an Esc is ours (then the app doesn't see it) and may not wait for a lock, so this is two
   counters: the newest session stopped, and the latest one decided. A dictation is decided by
@@ -80,8 +82,11 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   has lasted 350 ms (so it isn't another shortcut), `Polisher::warm` opens the connection with
   a free `GET /v1/models`, at most every 10 s, so the first rewrite skips DNS, TCP and TLS.
 - **`audio.rs`** — cpal input stream opened once, then paused/resumed per dictation; follows
-  default-device changes; mono mixdown in the callback. Between dictations `recover` reopens a
-  microphone that failed, and returns to the preferred one when the default stands in for it.
+  default-device changes; mono mixdown in the callback. Which device that is, `mic.rs` decides,
+  apart from cpal so it is tested everywhere: between dictations `recover` reopens a microphone that
+  failed, and returns to the preferred one when the default stands in for it. A stream that works is
+  only closed once its replacement is open; a preferred microphone that is listed but doesn't open
+  is tried again after 10 s, then ever more rarely.
 - **`watch.rs`** — judges one recording's audio: no audio for 2 s (5 s before the first, for slow
   Bluetooth headsets; 300 ms after an error from the system, as not every error is fatal) means the
   device is gone, and nothing above -70 dBFS for the first 3 s that it is muted. Losing the device
