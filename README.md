@@ -15,10 +15,12 @@ languages, including English and Bulgarian, with punctuation and capitalisation)
 | --- | --- |
 | Hold the hotkey, speak, release | Dictate into the focused app |
 | While holding, tap **Space** | Switch to hands-free; press the hotkey again to finish |
-| **Esc** while recording | Discard the recording |
+| **Esc** while recording, or until the text is in | Discard the dictation |
+| Icon menu → **Copy last dictation** | Get the last text back, for example if it couldn't be inserted |
 
 The hotkey is **Ctrl+Win** on Windows and **Fn** (🌐) on macOS; *Settings…* changes it.
-An optional second hotkey dictates polished prompts (see below).
+An optional second hotkey dictates polished prompts (see below). Esc goes to your app as usual
+whenever there is no dictation to discard.
 
 ## Polished prompts (optional)
 
@@ -31,9 +33,9 @@ coding assistants, in English or another language such as Bulgarian, with Englis
 kept in English. The normal hotkey stays exactly as it is, so you can switch between the two.
 
 It is off until you set it up in *Settings…* → *Polished prompts*: pick a hotkey ("Off" turns
-it off again) and paste your API key from console.anthropic.com. The key field then shows the
-first half of the key and stars for the rest; clear it to remove the key. The same settings, and
-a few more, are in `config.toml`:
+it off again) and paste your API key from console.anthropic.com. The key field then shows only
+the last 4 characters of the key; clear it to remove the key. The same settings, and a few more,
+are in `config.toml`:
 
 ```toml
 [polish]
@@ -48,7 +50,9 @@ Rewrites start while you are still talking: at every pause the text so far is se
 release the key the result is often on its way already. The indicator is violet for a polished
 prompt (a sparkle instead of the red dot) and stays violet until the text arrives. If it fails
 or takes longer than `timeout_ms`, the plain text is inserted with an error sound. Your
-`vocabulary` is passed along so its spellings survive. A longer hotkey that contains the normal
+`vocabulary` is passed along so its spellings survive. If you switch to another window before the
+polished text arrives, it is not typed there: a message says so, and *Copy last dictation* has the
+text. (Another tab or field in the same window isn't noticed.) A longer hotkey that contains the normal
 one (`fn+shift` with `fn`) works if you press the extra key within 300 ms.
 
 If polishing fails, the log (*Open log*) says why. Common causes: the key's ID (`apikey_…`)
@@ -69,16 +73,27 @@ two lines and stays until the text is in. The text itself still goes into the ap
 finish, so nothing in the app changes under you. Turn the caption off with
 `live_preview = false`.
 
+Short messages appear in the same place when there is something to know: the progress of the first
+download and "Ready. Hold Ctrl+Win and speak." after it, that the model is still loading if you
+press the hotkey too early, no sound from the microphone (muted or unplugged), and text that could
+not be inserted, with where to find it. They never take focus either. They also show with
+`indicator = false`, which only turns off what you see during a normal dictation: without them, a
+first start or a lost text would look like Dictum doing nothing.
+
+If the microphone stops working while you speak, what you said until then is still inserted. With a
+chosen `microphone` unplugged, Dictum uses the system default and goes back once yours returns.
+
 An icon in the tray (Windows) or menu bar (macOS) shows the state (grey = ready, red =
 listening, violet with a white sparkle = listening for a polished prompt, amber = transcribing,
 amber with a violet sparkle = finishing a polished prompt, blue = loading, dark red with "!" =
-something is wrong; the tooltip says what) and its menu has *Settings…*, *Open log*, *Start
-with Windows* / *Start at login*, *Check for updates*, *Restart* and *Quit*.
+something is wrong; the tooltip says what) and its menu has *Copy last dictation*, *Settings…*,
+*Open log*, *Start with Windows* / *Start at login*, *Check for updates*, *Restart* and *Quit*.
 Short sounds mark start/stop (can be turned off).
 
-On first launch Dictum downloads the speech model (~670 MB, checksum-verified, resumable) to
+On first launch Dictum downloads the speech model (~725 MB, checksum-verified, resumable) to
 `%LOCALAPPDATA%\Dictum\models` on Windows or `~/Library/Application Support/Dictum/models` on
-macOS; the icon shows progress.
+macOS; a message on screen and the icon show progress. If the connection stalls, it is tried again
+and continues where it stopped.
 
 ## Settings
 
@@ -92,10 +107,16 @@ Everything is stored in `config.toml` (`%APPDATA%\Dictum` on Windows,
 documented (the settings window keeps your comments and formatting). Highlights:
 
 - `hotkey` — e.g. `"ctrl+win"` (Windows default), `"fn"` (macOS default), `"right_ctrl"`,
-  `"right_alt"` / `"right_option"`, `"right_cmd"`, `"f13"`
+  `"right_alt"` / `"right_option"`, `"right_cmd"`, `"f13"`. Refused, with the reason: keys the
+  system never passes on (`fn` on Windows), a plain letter or anything else that would go off while
+  you type, and a hotkey with the hands-free or cancel key in it. A file that already has one
+  doesn't stop Dictum: it keeps a hotkey that works, uses the default for one that can't, and says so
+- `copy_last_hotkey` — copies the last dictation, like the menu does, e.g. `"ctrl+alt+c"`; off (empty)
+  by default
 - `insert_method` — `"paste"` (default; restores your clipboard afterwards and keeps dictated
   text out of clipboard history) or `"type"` (never touches the clipboard)
-- `remove_fillers`, `voice_commands` ("new line" / "new paragraph"), `trailing_space`
+- `remove_fillers` ("um", "uh", „ъм“, „ъъ“, „ммм“; never words like „ами“ or „значи“),
+  `voice_commands` ("new line" / "new paragraph", „нов ред“ / „нов абзац“), `trailing_space`
 - `remove_stutters` — "I I I want to" → "I want to", "w- want" → "want"; words people double on
   purpose ("had had", "very very") are kept
 - `hands_free_key`, `cancel_key` — `"space"` and `"escape"` by default
@@ -144,16 +165,23 @@ is at most half of the speech). See
 
 ## Privacy
 
-Audio never leaves the machine and is never written to disk. Dictated text is never logged.
+Audio never leaves the machine and is never written to disk. Dictated text is never logged or
+saved either: only the last dictation is kept, in memory, for *Copy last dictation*, until the next
+one replaces it or Dictum quits.
 The one exception is the optional polish hotkey: its dictations' text (never audio) is sent to
 Anthropic's API, along with your `vocabulary` and `instructions`. To save time, a polished
 dictation also connects to the API shortly after it starts (an empty request with just your key). Without
 `[polish]` set up, nothing is sent anywhere.
 When pasting, your previous clipboard contents (all formats) are put back and the dictated text
 stays out of clipboard history: Windows is told to exclude it from clipboard history and cloud
-clipboard, and on macOS it is marked transient so clipboard managers skip it. To paste faster,
+clipboard, and on macOS it is marked transient so clipboard managers skip it. *Copy last
+dictation* leaves the text on your clipboard, with the same marks. To paste faster,
 Dictum copies your clipboard into memory shortly after you start talking; that copy never leaves
 the app or touches disk, and is dropped once the paste is done or the dictation is cancelled.
+
+The API key is stored as plain text in `config.toml`, in your own user folder. On macOS a new file
+is readable only by you, and saving keeps whatever permissions the file has. Error messages about the file name the
+line and the setting, never what is written there.
 
 ## Installing
 
@@ -201,17 +229,21 @@ are kept. Every macOS release is signed with the same key, so the permissions yo
 1. Bump `version` in the root `Cargo.toml` (e.g. `0.5.0`) in a PR and merge it.
 2. Tag the merge commit: `git tag v0.5.0 && git push origin v0.5.0`.
 3. CI builds and tests everything, refuses to publish if the tag doesn't match `Cargo.toml`,
-   and creates the GitHub release with `dictum-windows-x64.zip`, `dictum-macos-arm64.zip` and
-   generated notes. *Check for updates* sees it from then on.
+   signs the macOS app and creates the GitHub release with `dictum-windows-x64.zip`,
+   `dictum-macos-arm64.zip` and generated notes. *Check for updates* sees it from then on.
 
-The macOS app is signed with the self-signed identity "Dictum Signing", which CI reads from the
+The macOS app is signed with the self-signed identity "Dictum Signing", from the
 `MACOS_SIGNING_P12` and `MACOS_SIGNING_PASSWORD` secrets (`scripts/macos-signing-cert.sh
---github` created them). macOS ties permissions to that identity, so keep it: a new one makes
-everyone grant the permissions again. Tag builds fail without it.
+--github` created them). Only the job *Sign the macOS app* reads them, only for a tag, in the
+environment `release`; other CI builds are signed ad hoc. macOS ties permissions to that identity,
+so keep it: a new one makes everyone grant the permissions again. Tag builds fail without it.
+
+*All checks passed* is the check to require before merging. A push to `main` skips the platform
+tests if the pull request already ran them on exactly the same files; a tag never skips anything.
 
 ## Building
 
-Rust 1.88+.
+Rust 1.92+.
 
 ```sh
 cargo build --release -p dictum          # Windows: target/release/dictum.exe
