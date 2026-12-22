@@ -2,11 +2,11 @@
 
 #[derive(Debug, Clone, Default)]
 pub struct TextOptions {
-    /// Drop hesitation sounds ("um", "uh", ...).
+    /// Drop hesitation sounds ("um", "uh", "ъм", ...).
     pub remove_fillers: bool,
     /// Drop stuttered repeats ("I I I want to" -> "I want to", "w- want" -> "want").
     pub remove_stutters: bool,
-    /// Turn spoken "new line" / "new paragraph" into line breaks.
+    /// Turn spoken "new line" / "new paragraph" ("нов ред" / "нов абзац") into line breaks.
     pub voice_commands: bool,
     /// Terms to write exactly as listed ("next.js", "turbo repo", "Shadn" -> "Next.js",
     /// "Turborepo", "shadcn"). The same list boosts recognition in the engine.
@@ -15,7 +15,34 @@ pub struct TextOptions {
     pub replacements: Vec<(String, String)>,
 }
 
-const FILLERS: &[&str] = &["um", "umm", "uh", "uhh", "uhm", "erm", "hmm", "mm"];
+/// English hesitations. Not "mm": in dictated text that is millimetres ("a 5 mm gap").
+const FILLERS: &[&str] = &["um", "umm", "uh", "uhh", "uhm", "erm", "hmm"];
+
+/// Whether a word (without its punctuation) is a hesitation sound.
+fn is_filler(word: &str) -> bool {
+    let word = word.to_lowercase();
+    FILLERS.contains(&word.as_str()) || is_bulgarian_filler(&word)
+}
+
+/// Bulgarian hesitations, however long they are drawn out: "ъм", "ъъм", "ъъ", "ммм", "хмм". Only
+/// sounds that are nothing else: "мм" is millimetres, "ъ" a letter, "хм" and "ъхъ" are said on
+/// purpose, and "ами", "значи" and "е" are words.
+fn is_bulgarian_filler(word: &str) -> bool {
+    let rest = word.trim_start_matches('ъ');
+    let vowels = word.chars().count() - rest.chars().count();
+    let after_h = rest.strip_prefix('х');
+    let hums = after_h.unwrap_or(rest);
+    if !hums.chars().all(|c| c == 'м') {
+        return false;
+    }
+    match (vowels, after_h.is_some(), hums.chars().count()) {
+        (0, false, hums) => hums >= 3,     // ммм
+        (0, true, hums) => hums >= 2,      // хмм
+        (vowels, false, 0) => vowels >= 2, // ъъ
+        (_, false, _) => true,             // ъм
+        (_, true, _) => false,             // ъхм
+    }
+}
 
 /// Joins the transcripts of consecutive segments of one dictation.
 ///
@@ -132,8 +159,7 @@ fn remove_fillers(text: &str) -> String {
     let mut capitalize_next = false;
     for raw in text.split(' ').filter(|w| !w.is_empty()) {
         let word = split_word(raw);
-        let is_filler = FILLERS.iter().any(|f| word.core.eq_ignore_ascii_case(f));
-        if !is_filler {
+        if !is_filler(word.core) {
             let mut w = raw.to_string();
             if capitalize_next {
                 w = capitalize_first(&w);
@@ -151,7 +177,7 @@ fn remove_fillers(text: &str) -> String {
                 *prev = if ends_sentence(&trimmed) { trimmed } else { trimmed + ending };
             }
         } else if at_sentence_start {
-            capitalize_next = word.core.starts_with(char::is_uppercase) || out.is_empty();
+            capitalize_next |= word.core.starts_with(char::is_uppercase) || out.is_empty();
         }
     }
     out.join(" ")
@@ -351,7 +377,9 @@ fn capitalize_first(word: &str) -> String {
 
 fn apply_voice_commands(text: &str) -> String {
     let mut out = text.to_string();
-    for (phrase, replacement) in [("new paragraph", "\n\n"), ("new line", "\n")] {
+    for (phrase, replacement) in
+        [("new paragraph", "\n\n"), ("new line", "\n"), ("нов абзац", "\n\n"), ("нов ред", "\n")]
+    {
         out = replace_command(&out, phrase, replacement);
     }
     out
@@ -465,6 +493,36 @@ mod tests {
         assert_eq!(process("Uh, um.", &fillers()), "");
     }
 
+    #[test]
+    fn millimetres_are_not_a_filler() {
+        for t in ["Leave a 5 mm gap.", "Остави 5 мм разстояние.", "The bolt is 12 mm, not 10 mm."]
+        {
+            assert_eq!(process(t, &fillers()), t);
+        }
+    }
+
+    #[test]
+    fn removes_bulgarian_fillers() {
+        assert_eq!(process("Ъм, добави нов бутон.", &fillers()), "Добави нов бутон.");
+        assert_eq!(process("Добави, ъъ, нов ъъм бутон.", &fillers()), "Добави, нов бутон.");
+        assert_eq!(process("Ммм, не знам. Ъъъ, хмм, добре.", &fillers()), "Не знам. Добре.");
+        assert_eq!(process("Мисля, ъм.", &fillers()), "Мисля.");
+        assert_eq!(process("Ъъъм.", &fillers()), "");
+    }
+
+    #[test]
+    fn keeps_bulgarian_words() {
+        for t in [
+            "Ами, значи, е, добре.",
+            "Ъгълът е 90 градуса.",
+            "Буквата ъ е особена.",
+            "Ъхъ, хм, а, и, о, у, ем.",
+            "Това е мама, а не хумус.",
+        ] {
+            assert_eq!(process(t, &fillers()), t);
+        }
+    }
+
     fn stutters() -> TextOptions {
         TextOptions { remove_stutters: true, ..Default::default() }
     }
@@ -523,6 +581,15 @@ mod tests {
         assert_eq!(process("Hello. New line. how are you?", &o), "Hello.\nHow are you?");
         assert_eq!(process("Dear Sam, new paragraph, thanks", &o), "Dear Sam\n\nThanks");
         assert_eq!(process("a newline here", &o), "a newline here");
+        assert_eq!(process("Здравей. Нов ред. как си?", &o), "Здравей.\nКак си?");
+        assert_eq!(process("Здравей, Иване, нов абзац, благодаря", &o), "Здравей, Иване\n\nБлагодаря");
+        assert_eq!(process("Първо. Нов ред. Second. New line. трето", &o), "Първо.\nSecond.\nТрето");
+        for t in ["Новия ред го няма.", "Подредени в нов редослед.", "Нови абзаци."]
+        {
+            assert_eq!(process(t, &o), t);
+        }
+        let off = TextOptions::default();
+        assert_eq!(process("Здравей. Нов ред. Как си?", &off), "Здравей. Нов ред. Как си?");
     }
 
     #[test]
