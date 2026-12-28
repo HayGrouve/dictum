@@ -142,8 +142,8 @@ One of the two hotkeys can contain the other:
 - `fn+shift` to polish, with `fn` as the normal one, works if you press the extra key within 300 ms.
 - `ctrl+win` to polish, with `ctrl+shift+win` as the normal one, works in any order: once Shift
   joins, it is a normal dictation, and what you say is not sent, whatever other key you touched
-  meanwhile. If you add Shift only after you have
-  spoken and paused, the text up to that pause may already have been sent; its rewrite is dropped.
+  meanwhile. If you add Shift only after you have spoken and paused, the text up to that pause may
+  already have been sent; its rewrite is dropped.
 
 With `ctrl` as the normal one and `right_ctrl` to polish, the right Ctrl polishes and the left one
 doesn't: a press means the more specific hotkey. Only the same hotkey twice (`ctrl+win` and

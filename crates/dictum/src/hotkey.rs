@@ -524,10 +524,10 @@ impl Machine {
 
     /// Whether `key` completes the plain hotkey while a polished dictation's keys are held: with
     /// `ctrl+shift+win` and, to polish, `ctrl+win`, that is Shift after Ctrl and Win. Whatever else
-    /// is down by now doesn't matter: a stray key within [`SHORTCUT_WINDOW`] has ended the
-    /// dictation already, and one after it is ignored, like the hands-free key that is still down from
-    /// its tap. Only when the polish hotkey has a key
-    /// the plain one doesn't are they two separate hotkeys, and the first one pressed counts.
+    /// is down by now doesn't matter: a stray key within [`SHORTCUT_WINDOW`] has ended the dictation
+    /// already, and one after it is ignored, like the hands-free key that is still down from its tap.
+    /// Only when the polish hotkey has a key the plain one doesn't are they two separate hotkeys, and
+    /// the first one pressed counts.
     fn completes_plain(&self, key: Key) -> bool {
         let plain = &self.hotkeys[0].1;
         let held_before = |m: &KeyMatch| self.down.iter().any(|&k| k != key && m.matches(k));

@@ -2,9 +2,9 @@
 //!
 //! The release zip is downloaded into memory and checked against the SHA-256 digest GitHub
 //! publishes for the asset, which shows that it is complete, and, if this version has public keys
-//! built in, against the owner's signature (`signature.rs`). Nothing on disk changes until every new file has been written next
-//! to the old ones. Then the new files are swapped in by renaming, and if a rename fails,
-//! everything is put back. What was replaced is deleted on the next start.
+//! built in, against the owner's signature (`signature.rs`). Nothing on disk changes until every new
+//! file has been written next to the old ones. Then the new files are swapped in by renaming, and if
+//! a rename fails, everything is put back. What was replaced is deleted on the next start.
 //! - Windows: the zip holds the exe and its DLLs; each file is swapped, which works even for the
 //!   running exe and its loaded DLLs.
 //! - macOS: the zip holds `Dictum.app`; the whole bundle is swapped, which works while it runs.
