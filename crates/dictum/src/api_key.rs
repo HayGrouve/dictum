@@ -1,13 +1,16 @@
 //! Where the API key for polished prompts is kept: in the system's credential store.
 //!
 //! `config.toml` is a way in. A key written there by hand, by an older version, or because the store
-//! failed is used, and moved on the next start: it is stored, read back, and only then
-//! taken out of the file, so at every moment it is in one of the two. The file's key is the newer
-//! one, so it replaces a stored one. Without either, `ANTHROPIC_API_KEY` counts (`config.rs`).
+//! failed is used, and moved on the next start: it is stored, read back, and only then taken out of
+//! the file, so at every moment it is in one of the two. The file's key is the newer one, so it
+//! replaces a stored one. Without either, `ANTHROPIC_API_KEY` counts (`config.rs`).
+//!
+//! A store that can't be read at the start is asked again when the key is needed ([`Source`]).
 
 use std::path::Path;
+use std::sync::Mutex;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::config::{self, Config};
 
@@ -15,12 +18,60 @@ use crate::config::{self, Config};
 pub trait Store {
     /// What the system calls it, to go in a sentence.
     fn name(&self) -> &'static str;
+    /// What the user can do when it can't be read: one sentence, without the full stop.
+    fn when_unread(&self) -> &'static str;
     /// `None` if there is no key in it; an error if that can't be told.
     fn read(&self) -> Result<Option<String>>;
     /// Replaces the key that is there, if any.
     fn write(&self, key: &str) -> Result<()>;
     /// Fine if there is none.
     fn delete(&self) -> Result<()>;
+}
+
+/// Where polishing gets the key from.
+pub struct Source(Mutex<State>);
+
+enum State {
+    Known(String),
+    /// Still in the store, which couldn't be read so far.
+    Stored(Box<dyn Store + Send>),
+}
+
+impl Source {
+    /// Fails if `key` isn't one.
+    pub fn known(key: Option<String>) -> Result<Self> {
+        Ok(Self(Mutex::new(State::Known(usable(key)?))))
+    }
+
+    pub fn stored(store: Box<dyn Store + Send>) -> Self {
+        Self(Mutex::new(State::Stored(store)))
+    }
+
+    /// The key. As long as it isn't known, this asks the store, which can take seconds: not for the
+    /// UI thread. Others who want it meanwhile wait for the same answer.
+    pub fn get(&self) -> Result<String> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let key = match &*state {
+            State::Known(key) => return Ok(key.clone()),
+            State::Stored(store) => {
+                let key = store.read().with_context(|| format!("no API key from {}", store.name()))?;
+                let key = usable(key)?;
+                log::info!("got the API key from {}", store.name());
+                key
+            }
+        };
+        *state = State::Known(key.clone());
+        Ok(key)
+    }
+}
+
+fn usable(key: Option<String>) -> Result<String> {
+    let key = key.map(|key| key.trim().to_string()).filter(|key| !key.is_empty());
+    let key = key.context("no API key: enter it in Settings → Polished prompts")?;
+    if key.starts_with(config::KEY_ID_PREFIX) {
+        bail!("the API key is a key ID, not a key (it should start with “sk-ant-”)");
+    }
+    Ok(key)
 }
 
 /// Stores `key` and makes sure that it can be read again.
@@ -56,9 +107,19 @@ pub fn stored(config: &Config, store: &dyn Store) -> Option<String> {
     })
 }
 
+/// What went wrong with the key at the start.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Trouble {
+    /// What to tell the user.
+    pub text: String,
+    /// There may be a key in the store, but it couldn't be read, and there is no other.
+    pub unread: bool,
+}
+
 /// At the start: moves the key from the file into the store, or gets it from there. Whatever goes
-/// wrong, `config` ends up with the key if there is one within reach. Returns what to tell the user.
-pub fn prepare(config: &mut Config, config_file: &Path, store: &dyn Store) -> Option<String> {
+/// wrong, `config` ends up with the key if there is one within reach.
+pub fn prepare(config: &mut Config, config_file: &Path, store: &dyn Store) -> Option<Trouble> {
+    let trouble = |text| Some(Trouble { text, unread: false });
     let name = store.name();
     let key = config.polish.api_key.trim().to_string();
     if key.is_empty() {
@@ -75,11 +136,10 @@ pub fn prepare(config: &mut Config, config_file: &Path, store: &dyn Store) -> Op
         };
         log::warn!("cannot read the API key from {name}: {error:#}");
         // Then the environment's does.
-        return config
-            .polish
-            .api_key()
-            .is_none()
-            .then(|| format!("{name} doesn't give out your API key; restart Dictum when it is unlocked"));
+        return config.polish.api_key().is_none().then(|| Trouble {
+            text: format!("{name} doesn't give out your API key. {}", store.when_unread()),
+            unread: true,
+        });
     }
     // Not a key at all: polishing says so, and it is easier to put right where it was written.
     if key.starts_with(config::KEY_ID_PREFIX) {
@@ -87,11 +147,11 @@ pub fn prepare(config: &mut Config, config_file: &Path, store: &dyn Store) -> Op
     }
     if let Err(e) = keep(store, &key) {
         log::warn!("the API key stays in the settings file; {name} did not take it: {e:#}");
-        return Some(format!("{name} didn't take your API key, so it stays in config.toml"));
+        return trouble(format!("{name} didn't take your API key, so it stays in config.toml"));
     }
     if let Err(e) = config::clear_api_key(config_file, &key) {
         log::warn!("the API key is in {name}, but also still in the settings file: {e:#}");
-        return Some(format!("your API key is in {name} now, but couldn't be removed from config.toml"));
+        return trouble(format!("your API key is in {name} now, but couldn't be removed from config.toml"));
     }
     log::info!("moved the API key from the settings file to {name}");
     None
@@ -143,6 +203,10 @@ pub mod testing {
     impl Store for Memory {
         fn name(&self) -> &'static str {
             "the test's store"
+        }
+
+        fn when_unread(&self) -> &'static str {
+            "Do something"
         }
 
         fn read(&self) -> Result<Option<String>> {
@@ -232,7 +296,8 @@ mod tests {
         for fault in [Fault::Read, Fault::Write, Fault::Forgets, Fault::Garbles] {
             let store = Memory::failing(fault);
             let mut config = file.load();
-            let told = prepare(&mut config, &file.0, &store).unwrap();
+            let Trouble { text: told, unread } = prepare(&mut config, &file.0, &store).unwrap();
+            assert!(!unread, "the key is there");
             assert!(told.contains("stays in config.toml") && !told.contains("SECRET"), "{told}");
             assert_eq!(config.polish.api_key().as_deref(), Some(KEY), "{fault:?}: works as before");
             assert_eq!(file.text(), FILE, "{fault:?}");
@@ -251,7 +316,8 @@ mod tests {
         // Edited since it was read: that key is not the one in the store.
         let edited = FILE.replace(KEY, "sk-ant-newer");
         std::fs::write(&file.0, &edited).unwrap();
-        let told = prepare(&mut config, &file.0, &store).unwrap();
+        let Trouble { text: told, unread } = prepare(&mut config, &file.0, &store).unwrap();
+        assert!(!unread, "the key is there");
         assert!(told.contains("couldn't be removed") && !told.contains("SECRET"), "{told}");
         assert_eq!(config.polish.api_key().as_deref(), Some(KEY));
         assert_eq!(file.text(), edited);
@@ -275,12 +341,74 @@ mod tests {
 
         // One that can't be read is, unless there is one in the environment.
         let told = prepare(&mut file.load(), &file.0, &Memory::failing(Fault::Read));
-        assert_eq!(told.is_some(), std::env::var_os("ANTHROPIC_API_KEY").is_none(), "{told:?}");
+        let text = "the test's store doesn't give out your API key. Do something".into();
+        let wanted =
+            std::env::var_os("ANTHROPIC_API_KEY").is_none().then_some(Trouble { text, unread: true });
+        assert_eq!(told, wanted);
         // Nobody asks for it while polishing is off.
         let mut config = file.load();
         config.polish.hotkey.clear();
         assert_eq!(prepare(&mut config, &file.0, &Memory::failing(Fault::Read)), None);
         assert_eq!(file.text(), empty);
+    }
+
+    /// Answers as listed, last first, and nothing after that.
+    struct Answers(Mutex<Vec<Result<Option<String>>>>);
+
+    impl Answers {
+        fn source(answers: impl IntoIterator<Item = Result<Option<String>>>) -> Source {
+            let mut answers: Vec<_> = answers.into_iter().collect();
+            answers.reverse();
+            Source::stored(Box::new(Self(Mutex::new(answers))))
+        }
+    }
+
+    impl Store for Answers {
+        fn name(&self) -> &'static str {
+            "the test's store"
+        }
+
+        fn when_unread(&self) -> &'static str {
+            unreachable!()
+        }
+
+        fn read(&self) -> Result<Option<String>> {
+            self.0.lock().unwrap().pop().expect("not asked again")
+        }
+
+        fn write(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+
+        fn delete(&self) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_store_that_did_not_answer_is_asked_until_it_does() {
+        let source = Answers::source([Err(anyhow::anyhow!("locked")), Ok(None), Ok(Some(KEY.into()))]);
+        assert_eq!(format!("{:#}", source.get().unwrap_err()), "no API key from the test's store: locked");
+        assert!(source.get().unwrap_err().to_string().contains("enter it in Settings"));
+        for _ in 0..3 {
+            assert_eq!(source.get().unwrap(), KEY, "and then never again");
+        }
+    }
+
+    #[test]
+    fn only_a_key_is_used() {
+        for (key, why) in [
+            (None, "enter it in Settings"),
+            (Some(" "), "enter it in Settings"),
+            (Some("apikey_01abc"), "key ID"),
+        ] {
+            let key = key.map(String::from);
+            let late = Answers::source([Ok(key.clone())]).get().unwrap_err();
+            for error in [Source::known(key).err().unwrap(), late] {
+                assert!(error.to_string().contains(why), "{error}");
+            }
+        }
+        assert_eq!(Source::known(Some(format!(" {KEY}\n"))).unwrap().get().unwrap(), KEY);
     }
 
     #[test]

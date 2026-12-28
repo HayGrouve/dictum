@@ -142,18 +142,20 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   by quoting it or the parser's message, as the line may hold the API key; `PolishConfig`'s `Debug`
   leaves the key out too. Saving writes a new file (0600 on Unix, or the old file's permissions)
   and swaps it in: `rename`, or `ReplaceFileW` on Windows, which keeps the access rights.
-- **`api_key.rs`** — keeps the API key in the system's credential store (`Store`): the Credential Manager through `CredWriteW` and friends on Windows, the Keychain on
-  macOS. A key found in the file at the start is stored, read back and compared before
-  `config::clear_api_key` cuts it out of the file, which stays the same byte for byte otherwise; if
-  any step fails, the file keeps the key and it is used from there. So a key in the file always
-  replaces the stored one, which also covers going back to an older version and forward again.
-  `settings::Form` saves a new key the same way, and puts the old one back if the file can't be
-  saved. On macOS, `platform/security_tool.rs` goes through `/usr/bin/security` rather than the API:
-  the Keychain gives an entry only to the program that made it, and as Dictum isn't signed with an
-  Apple certificate, every update would count as another program and ask for the login password. The
-  key is passed on its standard input, never as an argument. A Keychain that doesn't answer within 3 s
-  counts as failed, together with the calls right after it, and the settings window reads the key off
-  the main thread.
+- **`api_key.rs`** — keeps the API key in the system's credential store (`Store`): the Credential
+  Manager through `CredWriteW` and friends on Windows, the Keychain on macOS. A key found in the file
+  at the start is stored, read back and compared before `config::clear_api_key` cuts it out of the
+  file, which stays the same byte for byte otherwise; if any step fails, the file keeps the key and it
+  is used from there. So a key in the file always replaces the stored one, which also covers going
+  back to an older version and forward again. `settings::Form` saves a new key the same way, and puts
+  the old one back if the file can't be saved. On macOS, `platform/security_tool.rs` goes through
+  `/usr/bin/security` rather than the API: the Keychain gives an entry only to the program that made
+  it, and as Dictum isn't signed with an Apple certificate, every update would count as another
+  program and ask for the login password. The key is passed on its standard input, never as an
+  argument. A Keychain that doesn't answer within 3 s counts as failed, together with the calls right
+  after it, and the settings window reads the key off the main thread. If the store can't be read at
+  the start, a message says so, and `Source` asks again on the threads that polish until there is an
+  answer; meanwhile the plain text is inserted.
 - **`signature.rs`** — checks an update against the public keys in `assets/update-keys.txt`: a
   minisign file (Ed25519 over the BLAKE2b hash of the zip) whose trusted comment, itself signed, must
   be exactly `dictum v<version> <file name>`. Any line in the list, even one that can't be read, makes

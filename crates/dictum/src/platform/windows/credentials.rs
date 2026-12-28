@@ -42,6 +42,10 @@ impl Store for KeyStore {
         "Windows Credential Manager"
     }
 
+    fn when_unread(&self) -> &'static str {
+        "If polishing doesn't work, enter the key again in Settings → Polished prompts"
+    }
+
     fn read(&self) -> Result<Option<String>> {
         let mut found: *mut CREDENTIALW = std::ptr::null_mut();
         if unsafe { CredReadW(wide(TARGET).as_ptr(), CRED_TYPE_GENERIC, 0, &mut found) } == 0 {

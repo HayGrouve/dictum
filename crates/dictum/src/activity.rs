@@ -503,7 +503,7 @@ mod tests {
         for api_key in ["", "apikey_01abc"] {
             polish.api_key = api_key.into();
             // Without a key in the file, one may still be in the environment.
-            if let Err(error) = crate::polish::Polisher::from_config(&polish, &[]) {
+            if let Err(error) = crate::api_key::Source::known(polish.api_key()) {
                 activity.fail(Problem::Polish, polish_unavailable(&error));
                 whole(&activity);
             }

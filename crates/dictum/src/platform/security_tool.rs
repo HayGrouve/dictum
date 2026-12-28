@@ -89,6 +89,10 @@ impl Store for Keychain {
         "the macOS Keychain"
     }
 
+    fn when_unread(&self) -> &'static str {
+        "Unlock it; Dictum tries again at your next polished prompt"
+    }
+
     fn read(&self) -> Result<Option<String>> {
         let args = ["find-generic-password", "-s", self.service, "-a", ACCOUNT, "-w"];
         match self.run(&args, "")? {
