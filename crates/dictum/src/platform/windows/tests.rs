@@ -22,6 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::settings::{self as window, *};
 use super::*;
+use crate::api_key::Store;
 use crate::config::Config;
 use crate::flight::Flight;
 use crate::hotkey::{Action, Hotkey, Key, Style};
@@ -735,6 +736,36 @@ impl Drop for TempConfig {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The real Credential Manager, in an entry of its own.
+#[test]
+fn the_credential_manager_keeps_a_key() {
+    let _desktop = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+    let store = key_store();
+    store.delete().unwrap();
+    store.delete().expect("nothing to delete is fine");
+    assert_eq!(store.read().unwrap(), None);
+    for key in ["sk-ant-first", "sk-ant-api03-SECRET_1-a"] {
+        crate::api_key::keep(&store, key).unwrap();
+        assert_eq!(store.read().unwrap().as_deref(), Some(key));
+    }
+    assert!(store.write(&"x".repeat(5000)).is_err());
+    // As the Credential Manager's own window saves it.
+    let wide: Vec<u8> = "sk-ant-api03-SECRET_1-a".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    credentials::write(&wide).unwrap();
+    assert_eq!(store.read().unwrap().as_deref(), Some("sk-ant-api03-SECRET_1-a"));
+
+    step("the settings window shows it, and removes it");
+    let config = TempConfig::new("settings-key", SETTINGS_FILE);
+    window::open(&config.path());
+    let dialog = window::window().expect("settings window opens");
+    assert_eq!(text(dialog, ID_API_KEY), "********_1-a");
+    set_text(dialog, ID_API_KEY, "");
+    click(dialog, IDOK);
+    assert_eq!(window::take_saved(), Some(true), "asks for a restart");
+    assert_eq!(config.text(), SETTINGS_FILE, "file untouched");
+    assert_eq!(store.read().unwrap(), None);
 }
 
 fn click(dialog: HWND, id: i32) {

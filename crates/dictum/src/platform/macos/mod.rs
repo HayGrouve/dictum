@@ -39,6 +39,7 @@ pub use input::wait_for_modifiers_released;
 pub use keys::hotkey_held;
 
 use super::paste::{Gate, NotInserted, RESTORE_MARGIN, SNAPSHOT_DELAY, SnapshotTicket, Tickets};
+use super::security_tool::Keychain;
 use crate::app::{Command, spawn};
 use crate::config::InsertMethod;
 use crate::hotkey::Machine;
@@ -46,6 +47,11 @@ use crate::indicator::{Caption, Meter, Phase};
 use crate::notice::Tone;
 use crate::paths::Paths;
 use crate::ui::{Cue, Status};
+
+/// Where the API key is kept.
+pub fn key_store() -> Keychain {
+    Keychain::new()
+}
 
 /// Handle to the UI owned by the main thread; cheap to clone and usable from any thread.
 #[derive(Clone)]

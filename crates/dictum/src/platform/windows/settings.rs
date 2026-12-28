@@ -27,6 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{autostart, wide};
+use crate::api_key;
 use crate::config::Config;
 use crate::settings::{self, Control, Field, Form, Section, Value};
 
@@ -107,11 +108,14 @@ pub fn open(config_file: &Path) {
             return;
         }
     };
+    let (store, autostart) = (super::key_store(), autostart::is_enabled());
+    let stored = api_key::stored(&original, &store);
+    let form = Form::new(original, autostart).with_key_store(Box::new(store), stored);
     DIALOG.with(|d| {
         *d.borrow_mut() = Some(Dialog {
             hwnd: std::ptr::null_mut(),
             config_file: config_file.to_path_buf(),
-            form: Form::new(original, autostart::is_enabled()),
+            form,
             found_microphones: Arc::default(),
         })
     });

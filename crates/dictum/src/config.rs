@@ -63,7 +63,8 @@ impl ModelSetting {
 pub struct PolishConfig {
     /// Empty: no polish hotkey.
     pub hotkey: String,
-    /// Anthropic API key; empty means the `ANTHROPIC_API_KEY` environment variable.
+    /// Anthropic API key. In the file only until it has been moved to the system's credential store
+    /// (`api_key.rs`); empty means the `ANTHROPIC_API_KEY` environment variable.
     pub api_key: String,
     pub model: String,
     /// After this long past the release, the unpolished text is inserted instead.
@@ -547,6 +548,27 @@ pub fn save_changes(path: &Path, from: &Config, to: &Config) -> Result<bool> {
     Ok(true)
 }
 
+/// Takes the API key out of the file, which must still have `key`, and changes nothing else in it.
+pub fn clear_api_key(path: &Path, key: &str) -> Result<()> {
+    let text = std::fs::read_to_string(path).context("cannot read it")?;
+    write_file(path, &without_api_key(&text, key)?).context("cannot write it")
+}
+
+fn without_api_key(text: &str, key: &str) -> Result<String> {
+    // Errors must not carry the parser's message, which quotes the file.
+    let doc = toml_edit::Document::parse(text).ok().context("it can't be read any more")?;
+    let value = doc.get("polish").and_then(|polish| polish.get("api_key")).and_then(Item::as_value);
+    let value = value.filter(|v| v.as_str().is_some_and(|v| v.trim() == key));
+    let span = value.and_then(Value::span).context("it has another key now")?;
+    let mut cleared = text.to_string();
+    cleared.replace_range(span, "\"\"");
+    let kept = Config::parse(&cleared)?.polish.api_key;
+    if !kept.is_empty() {
+        bail!("the key can't be found in it");
+    }
+    Ok(cleared)
+}
+
 /// The settings window's fields, written into `text` where they changed.
 fn edit(text: &str, from: &Config, to: &Config) -> Result<String> {
     let mut doc: DocumentMut =
@@ -714,7 +736,10 @@ vocabulary = []
 # here, adding Shift makes it a normal dictation.
 hotkey = ""
 
-# Anthropic API key (console.anthropic.com). Empty: the ANTHROPIC_API_KEY environment variable.
+# Anthropic API key (console.anthropic.com). Best set in Settings…. If you put it here, Dictum moves
+# it to the system's credential store (Windows Credential Manager or macOS Keychain) at the next
+# start and empties this again. Without a key there or here: the ANTHROPIC_API_KEY environment
+# variable.
 api_key = ""
 
 model = "claude-haiku-5-5"
@@ -1091,7 +1116,7 @@ mod tests {
         let mut to = from.clone();
         to.polish.api_key = "sk-ant-test".into();
         let edited = edit(&text, &from, &to).unwrap();
-        assert!(edited.contains("the ANTHROPIC_API_KEY environment variable.\napi_key = \"sk-ant-test\"\n"));
+        assert!(edited.contains("environment\n# variable.\napi_key = \"sk-ant-test\"\n"));
         assert_eq!(edited.matches("api_key").count(), text.matches("api_key").count());
         assert_eq!(Config::parse(&edited).unwrap().polish.api_key, "sk-ant-test");
 
@@ -1120,6 +1145,38 @@ mod tests {
         let twice = edit(&edited, &to, &again).unwrap();
         assert_eq!(twice.matches("[polish]").count(), 1);
         assert_eq!(Config::parse(&twice).unwrap().polish.hotkey, "right_option");
+    }
+
+    #[test]
+    fn the_api_key_is_cut_out_of_any_file() {
+        const KEY: &str = "sk-ant-api03-SECRET";
+        for text in [
+            "[polish]\napi_key = \"KEY\"\n",
+            "\u{feff}# Мой\r\nhotkey=\"f13\"\r\n\r\n[polish]\r\n  api_key  =  'KEY'   # ключ\r\nmodel = \"m\"",
+            "polish = { hotkey = \"f14\", api_key = \"KEY\" }\nsounds = false\n",
+            "polish.api_key = \"\"\"KEY\"\"\"\npolish.timeout_ms = 1\n",
+            "[polish]\napi_key = \" KEY \"\n[replacements]\n\"a\" = \"b\"\n",
+        ] {
+            let text = text.replace("KEY", KEY);
+            let cleared = without_api_key(&text, KEY).unwrap();
+            assert_eq!(Config::parse(&cleared).unwrap().polish.api_key, "");
+            // The rest is the same, byte for byte.
+            let quoted = ["\"\"\"KEY\"\"\"", "\" KEY \"", "\"KEY\"", "'KEY'"].map(|q| q.replace("KEY", KEY));
+            let quoted = quoted.iter().find(|q| text.contains(q.as_str())).unwrap();
+            assert_eq!(cleared, text.replace(quoted, "\"\""));
+
+            let error = format!("{:?}", without_api_key(&text, "sk-ant-other").unwrap_err());
+            assert!(error.contains("another key") && !error.contains("SECRET"), "{error}");
+        }
+        for text in [
+            "",
+            "[polish]\n",
+            "api_key = \"sk-ant-api03-SECRET\"\n",
+            "[polish]\napi_key = \"sk-ant-api03-SECRET\n",
+        ] {
+            let error = format!("{:?}", without_api_key(text, KEY).unwrap_err());
+            assert!(!error.contains("SECRET"), "{error}");
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ use dictum_engine::model::DownloadProblem;
 use dictum_engine::{Parakeet, Vad};
 
 use crate::activity::{self, Activity, Loading, Problem};
+use crate::api_key;
 use crate::audio::Mic;
 use crate::config::{Config, InsertMethod};
 use crate::flight::Flight;
@@ -85,7 +86,7 @@ pub fn run() -> Result<()> {
     let first_run = !paths.config_file.exists();
     // What is wrong with the settings: for the tray, and for a message.
     let mut settings_errors: Vec<(String, String)> = Vec::new();
-    let config = Config::load_or_create(&paths.config_file).unwrap_or_else(|e| {
+    let mut config = Config::load_or_create(&paths.config_file).unwrap_or_else(|e| {
         log::error!("{e:#}");
         let cause = e.root_cause();
         settings_errors.push((
@@ -94,6 +95,7 @@ pub fn run() -> Result<()> {
         ));
         Config::default()
     });
+    let api_key_problem = api_key::prepare(&mut config, &paths.config_file, &platform::key_store());
     let (bindings, key_problems) = config.bindings();
     for problem in &key_problems {
         log::warn!("{problem}");
@@ -134,6 +136,8 @@ pub fn run() -> Result<()> {
     if let Some((short, error)) = settings_errors.first() {
         activity.fail(Problem::Settings, short.clone());
         activity.notify(notice::settings(error));
+    } else if let Some(problem) = &api_key_problem {
+        activity.notify(notice::settings(problem));
     }
     if let Some(error) = polish_error {
         activity.fail(Problem::Polish, error);

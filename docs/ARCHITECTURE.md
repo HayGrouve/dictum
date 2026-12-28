@@ -81,7 +81,7 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   hotkey completed within 300 ms switches a fresh dictation to it. In doubt it is a plain one, as
   that must never reach the API by mistake: completing the plain hotkey while the polish one's keys
   are held (`ctrl+win`, then Shift for `ctrl+shift+win`; `right_ctrl`, then Win for `ctrl+win`)
-  makes it plain at any time. `set_style` tells the worker at once, past the jobs in its queue, and
+  makes it plain at any time, whatever else is down by then. `set_style` tells the worker at once, past the jobs in its queue, and
   drops a rewrite under way. A press that matches both hotkeys means the narrower one (`right_ctrl`
   rather than `ctrl`), or the plain one if neither is. `Config::bindings` turns polishing off only if
   exactly the same presses match both. While the hotkey is held, nothing goes to the API for the
@@ -142,8 +142,26 @@ Runtime ships prebuilt for Windows (with DirectML), macOS (with CoreML) and Linu
   by quoting it or the parser's message, as the line may hold the API key; `PolishConfig`'s `Debug`
   leaves the key out too. Saving writes a new file (0600 on Unix, or the old file's permissions)
   and swaps it in: `rename`, or `ReplaceFileW` on Windows, which keeps the access rights.
+- **`api_key.rs`** — keeps the API key in the system's credential store (`Store`): the Credential Manager through `CredWriteW` and friends on Windows, the Keychain on
+  macOS. A key found in the file at the start is stored, read back and compared before
+  `config::clear_api_key` cuts it out of the file, which stays the same byte for byte otherwise; if
+  any step fails, the file keeps the key and it is used from there. So a key in the file always
+  replaces the stored one, which also covers going back to an older version and forward again.
+  `settings::Form` saves a new key the same way, and puts the old one back if the file can't be
+  saved. On macOS, `platform/security_tool.rs` goes through `/usr/bin/security` rather than the API:
+  the Keychain gives an entry only to the program that made it, and as Dictum isn't signed with an
+  Apple certificate, every update would count as another program and ask for the login password. The
+  key is passed on its standard input, never as an argument. A Keychain that doesn't answer within 3 s
+  counts as failed, together with the calls right after it, and the settings window reads the key off
+  the main thread.
+- **`signature.rs`** — checks an update against the public keys in `assets/update-keys.txt`: a
+  minisign file (Ed25519 over the BLAKE2b hash of the zip) whose trusted comment, itself signed, must
+  be exactly `dictum v<version> <file name>`. Any line in the list, even one that can't be read, makes
+  signatures mandatory; CI applies the same rule to decide whether a release starts as a draft. See
+  [SIGNING.md](SIGNING.md).
 - **`update.rs`** — on-demand updates from GitHub Releases (`releases/latest`): this platform's
-  asset is checked against GitHub's SHA-256 `digest`, unpacked in memory, written next to what it
+  asset is checked against GitHub's SHA-256 `digest` and its signature (a newer release without one
+  isn't offered, if signatures are mandatory), unpacked in memory, written next to what it
   replaces as `*.dictum-new`, then swapped in by renaming with the old copy kept as
   `*.dictum-old` until the next start; any failed rename rolls the swap back. On Windows that is
   each file (allowed for the running exe and loaded DLLs), on macOS the whole `Dictum.app`
