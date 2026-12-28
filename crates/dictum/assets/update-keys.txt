@@ -1,0 +1,8 @@
+# Public keys that updates must be signed with, one per line ("RW…"); any one of them will do.
+# Lines that start with # don't count.
+#
+# The first key here switches signing on: from that version on, Dictum installs only updates with a
+# valid signature, and CI leaves each release as a draft until it is signed. Every installed version
+# trusts the keys it was built with, so read docs/SIGNING.md before you add or remove one.
+#
+# Only ever public keys. A secret key belongs nowhere near this repository.

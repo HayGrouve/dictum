@@ -18,6 +18,7 @@ mod notice;
 mod pipeline;
 mod polish;
 mod settings;
+mod signature;
 mod sounds;
 mod ui;
 mod update;

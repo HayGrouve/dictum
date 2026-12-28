@@ -1,7 +1,8 @@
 //! Updates from GitHub Releases, only when the user asks (tray → Check for updates).
 //!
 //! The release zip is downloaded into memory and checked against the SHA-256 digest GitHub
-//! publishes for the asset. Nothing on disk changes until every new file has been written next
+//! publishes for the asset, which shows that it is complete, and, if this version has public keys
+//! built in, against the owner's signature (`signature.rs`). Nothing on disk changes until every new file has been written next
 //! to the old ones. Then the new files are swapped in by renaming, and if a rename fails,
 //! everything is put back. What was replaced is deleted on the next start.
 //! - Windows: the zip holds the exe and its DLLs; each file is swapped, which works even for the
@@ -15,6 +16,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+
+use crate::signature::{self, Keys};
 
 const LATEST_RELEASE: &str = "https://api.github.com/repos/HayGrouve/dictum/releases/latest";
 /// This platform's release download.
@@ -64,7 +67,21 @@ pub struct Release {
     pub notes: String,
     url: String,
     sha256: String,
+    /// Where its signature is, if it has one.
+    signature_url: Option<String>,
 }
+
+/// A release that can't be offered, because this version wants updates signed.
+#[derive(Debug)]
+struct Unsigned(Version);
+
+impl fmt::Display for Unsigned {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Dictum {} is out, but it is not signed, so it can't be installed.", self.0)
+    }
+}
+
+impl std::error::Error for Unsigned {}
 
 #[derive(Deserialize)]
 struct ApiRelease {
@@ -92,6 +109,9 @@ fn parse_release(json: &[u8]) -> Result<Release> {
     let version = Version::parse(&api.tag_name)
         .with_context(|| format!("release tag {:?} is not a version", api.tag_name))?;
     ensure!(!api.draft && !api.prerelease, "release {} is not final", api.tag_name);
+    let signature_name = format!("{ASSET}{}", signature::SUFFIX);
+    let signature_url =
+        api.assets.iter().find(|a| a.name == signature_name).map(|a| a.browser_download_url.clone());
     let asset = api
         .assets
         .into_iter()
@@ -108,14 +128,25 @@ fn parse_release(json: &[u8]) -> Result<Release> {
         notes: api.body.unwrap_or_default().trim().to_string(),
         url: asset.browser_download_url,
         sha256,
+        signature_url,
     })
 }
 
 /// Asks GitHub for the latest release; `Some` if it is newer than `current`.
 pub fn check(current: Version) -> Result<Option<Release>> {
     let json = dictum_engine::model::http_get(LATEST_RELEASE, "application/vnd.github+json", 1 << 20)?;
-    let release = parse_release(&json)?;
-    Ok((release.version > current).then_some(release))
+    offered(parse_release(&json)?, current, Keys::built_in())
+}
+
+/// `release` if it can be installed over `current`; an error if it is newer but lacks a signature.
+fn offered(release: Release, current: Version, keys: Keys) -> Result<Option<Release>> {
+    if release.version <= current {
+        return Ok(None);
+    }
+    if keys.required() && release.signature_url.is_none() {
+        return Err(Unsigned(release.version).into());
+    }
+    Ok(Some(release))
 }
 
 /// Where updates go: the folder holding the exe (Windows) or the app bundle Dictum runs from
@@ -135,11 +166,39 @@ pub fn app_bundle(exe: &Path) -> Option<PathBuf> {
 
 /// Downloads `release`, verifies it and replaces what is at `target` (see [`install_target`]).
 pub fn install(release: &Release, target: &Path) -> Result<()> {
-    let zip = dictum_engine::model::http_get(&release.url, "application/octet-stream", 500 << 20)
-        .context("download failed")?;
-    let digest: String = Sha256::digest(&zip).iter().map(|b| format!("{b:02x}")).collect();
-    ensure!(digest == release.sha256, "download is corrupt (checksum mismatch)");
+    install_with(release, target, Keys::built_in(), dictum_engine::model::http_get)
+}
+
+/// [`install`] with any `keys`, and `get` to fetch a URL (with what to accept, and a size limit).
+fn install_with(
+    release: &Release,
+    target: &Path,
+    keys: Keys,
+    get: impl Fn(&str, &str, u64) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let signature = match &release.signature_url {
+        Some(url) if keys.required() => {
+            let text = get(url, "application/octet-stream", 1 << 14).context("cannot get its signature")?;
+            Some(String::from_utf8(text).context("its signature can't be read")?)
+        }
+        _ => None,
+    };
+    let zip = get(&release.url, "application/octet-stream", 500 << 20).context("download failed")?;
+    verify(release, &zip, signature.as_deref(), keys)?;
     replace(target, &zip)
+}
+
+/// Whether `zip` is what was released, and by the owner if this version has `keys`.
+fn verify(release: &Release, zip: &[u8], signature: Option<&str>, keys: Keys) -> Result<()> {
+    let digest: String = Sha256::digest(zip).iter().map(|b| format!("{b:02x}")).collect();
+    ensure!(digest == release.sha256, "download is corrupt (checksum mismatch)");
+    if keys.required() {
+        let signature = signature.ok_or(Unsigned(release.version))?;
+        keys.verify(zip, signature, release.version, ASSET).with_context(|| {
+            format!("Dictum {} was refused, as it may not come from Dictum's author", release.version)
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -166,7 +225,7 @@ pub fn remove_leftovers(bundle: &Path) -> usize {
 
 /// What the update dialogs say, the same on every platform.
 pub mod text {
-    use super::{Release, Version};
+    use super::{Release, Unsigned, Version};
 
     /// Longest excerpt of the release notes shown when offering an update.
     const MAX_NOTES: usize = 700;
@@ -176,6 +235,9 @@ pub mod text {
     }
 
     pub fn check_failed(e: &anyhow::Error) -> String {
+        if let Some(unsigned) = e.downcast_ref::<Unsigned>() {
+            return format!("{unsigned}\n\nThat may only take a while; try again later.");
+        }
         let detail = if format!("{e:#}").contains("404") {
             "No release has been published yet.".to_string()
         } else {
@@ -386,6 +448,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::signature::testing::Key;
 
     #[test]
     fn versions_parse_and_compare() {
@@ -432,6 +495,129 @@ mod tests {
         assert_eq!(r.url, "https://x/d.zip");
         assert_eq!(r.sha256, "abcdef");
         assert_eq!(r.notes, "What's new:\n- faster");
+    }
+
+    /// Release 0.3.0 with this platform's zip, and its signature if there is one.
+    fn release(zip: &[u8], signed: bool) -> Release {
+        let digest: String = Sha256::digest(zip).iter().map(|b| format!("{b:02x}")).collect();
+        let mut json = release_json(&format!("sha256:{digest}"));
+        if signed {
+            let asset = format!(
+                r#"[{{"name": "{ASSET}.minisig", "browser_download_url": "https://x/s", "digest": null}},"#
+            );
+            json = json.replace("\"assets\": [", &format!("\"assets\": {asset}"));
+        }
+        parse_release(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_release_is_offered_once_it_is_signed() {
+        let (old, new) = (Version(0, 2, 0), Version(0, 3, 0));
+        let keys = Keys::listed(Key::new(1).public());
+        let none = Keys::listed("# none yet".into());
+        assert_eq!(release(b"zip", true).signature_url.as_deref(), Some("https://x/s"));
+        // Without a key, nothing has to be signed.
+        for signed in [true, false] {
+            assert!(offered(release(b"zip", signed), old, none).unwrap().is_some());
+            assert!(offered(release(b"zip", signed), new, none).unwrap().is_none());
+        }
+        assert!(offered(release(b"zip", true), old, keys).unwrap().is_some());
+        let error = offered(release(b"zip", false), old, keys).unwrap_err();
+        let message = text::check_failed(&error);
+        assert!(message.contains("Dictum 0.3.0 is out, but it is not signed"), "{message}");
+        // The version that runs already isn't news, signed or not.
+        for signed in [true, false] {
+            assert!(offered(release(b"zip", signed), new, keys).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn only_what_the_owner_signed_is_installed() {
+        let key = Key::new(1);
+        let keys = Keys::listed(key.public());
+        let none = Keys::listed(String::new());
+        let release = release(b"zip", true);
+        let good = key.sign(b"zip", release.version, ASSET);
+        verify(&release, b"zip", Some(&good), keys).unwrap();
+        // Without a key, the checksum decides.
+        verify(&release, b"zip", None, none).unwrap();
+        assert!(verify(&release, b"other", None, none).is_err());
+
+        let other_platform = if cfg!(target_os = "macos") { "windows-x64" } else { "macos-arm64" };
+        for (signature, why) in [
+            (None, "is not signed"),
+            (Some(String::new()), "can't be read"),
+            (Some(Key::new(2).sign(b"zip", release.version, ASSET)), "doesn't know"),
+            (Some(key.sign(b"other", release.version, ASSET)), "doesn't match"),
+            (Some(key.sign(b"zip", Version(0, 2, 0), ASSET)), "something else"),
+            (
+                Some(key.sign(b"zip", release.version, &format!("dictum-{other_platform}.zip"))),
+                "something else",
+            ),
+        ] {
+            let error = verify(&release, b"zip", signature.as_deref(), keys).unwrap_err();
+            let message = text::failed(&error);
+            assert!(message.contains(why) && message.contains("Dictum was not changed"), "{message}");
+        }
+    }
+
+    /// Something to update, and the zip that does it.
+    fn installed(name: &str) -> (TempDir, PathBuf, PathBuf, Vec<u8>) {
+        let dir = TempDir::new(name);
+        #[cfg(windows)]
+        let (target, exe, zip) = (dir.0.clone(), dir.0.join(EXE), zip_of(&[(EXE, "v2")]));
+        #[cfg(not(windows))]
+        let (target, exe, zip) = {
+            let bundle = dir.0.join(BUNDLE);
+            let name = format!("{BUNDLE}/{BUNDLE_EXE}");
+            (bundle.clone(), bundle.join(BUNDLE_EXE), zip_of(&[(name.as_str(), "v2")]))
+        };
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "v1").unwrap();
+        (dir, target, exe, zip)
+    }
+
+    /// The whole way from the release to the files on disk, but for the network.
+    #[test]
+    fn installing_fetches_and_checks_the_signature() {
+        let (key, other) = (Key::new(1), Key::new(2));
+        let keys = Keys::listed(key.public());
+        // The signature GitHub has, if any, and whether the update goes in.
+        for (name, signer, goes_in) in
+            [("good", Some(&key), true), ("other", Some(&other), false), ("gone", None, false)]
+        {
+            let (_dir, target, exe, zip) = installed(&format!("install-{name}"));
+            let release = release(&zip, true);
+            let get = |url: &str, _: &str, _: u64| match (url, signer) {
+                ("https://x/d.zip", _) => Ok(zip.clone()),
+                ("https://x/s", Some(signer)) => Ok(signer.sign(&zip, release.version, ASSET).into_bytes()),
+                _ => bail!("404"),
+            };
+            let result = install_with(&release, &target, keys, get);
+            assert_eq!(result.is_ok(), goes_in, "{name}: {result:?}");
+            let now = std::fs::read_to_string(&exe).unwrap();
+            assert_eq!(now, if goes_in { "v2" } else { "v1" }, "{name}");
+        }
+        // One that names no signature at all, and one that arrives damaged.
+        for (signed, damaged) in [(false, false), (true, true)] {
+            let (_dir, target, exe, zip) = installed("install-refused");
+            let release = release(&zip, signed);
+            let served = if damaged { b"damaged".to_vec() } else { zip.clone() };
+            let get = |url: &str, _: &str, _: u64| match url {
+                "https://x/d.zip" => Ok(served.clone()),
+                _ => Ok(key.sign(&served, release.version, ASSET).into_bytes()),
+            };
+            assert!(install_with(&release, &target, keys, get).is_err());
+            assert_eq!(std::fs::read_to_string(&exe).unwrap(), "v1");
+        }
+        // Without a key, there is no signature to fetch.
+        let (_dir, target, exe, zip) = installed("install-no-keys");
+        let get = |url: &str, _: &str, _: u64| {
+            assert_eq!(url, "https://x/d.zip");
+            Ok(zip.clone())
+        };
+        install_with(&release(&zip, true), &target, Keys::listed(String::new()), get).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "v2");
     }
 
     #[test]
