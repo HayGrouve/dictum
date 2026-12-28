@@ -3,11 +3,11 @@
 # docs/SIGNING.md.
 #   scripts/release-signing.sh new-key KEY-FILE            create a key (asks for a password)
 #   scripts/release-signing.sh download VERSION FOLDER     get the files of a release, draft or not
-#   scripts/release-signing.sh sign KEY-FILE VERSION FOLDER    sign them (works offline)
+#   scripts/release-signing.sh sign KEY-FILE VERSION FOLDER    sign them
 #   scripts/release-signing.sh publish VERSION FOLDER      upload the signatures and publish
 #
-# Needs minisign (Ubuntu and WSL: sudo apt install minisign; macOS: brew install minisign), and to
-# download and publish gh, signed in (gh auth login). Run it on your own computer only, never in CI.
+# Needs minisign (Ubuntu and WSL: sudo apt install minisign; macOS: brew install minisign), git, and
+# to download and publish gh, signed in (gh auth login). Run it on your own computer only, never in CI.
 set -eu
 
 repository=HayGrouve/dictum
@@ -42,6 +42,23 @@ version_of() {
     echo "$version"
 }
 
+# Makes the folder $1. It is taken away again if it is still empty when the script ends.
+make_folder() {
+    made=$1
+    first_made=$1
+    while [ ! -e "$(dirname "$first_made")" ]; do first_made=$(dirname "$first_made"); done
+    trap remove_empty EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    mkdir -p "$made"
+}
+
+# Only folders that this script made, and rmdir only takes empty ones.
+remove_empty() {
+    while rmdir "$made" 2>/dev/null && [ "$made" != "$first_made" ]; do made=$(dirname "$made"); done
+}
+
 sha256() {
     if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1
 }
@@ -49,6 +66,21 @@ sha256() {
 # The keys in a list like assets/update-keys.txt, as signature.rs reads them.
 public_keys() {
     sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^#/d; /^$/d'
+}
+
+# The keys built into the release tagged $1, as GitHub has it. Whatever is checked out here may be
+# older or newer. Nothing if that version has no list of keys, or an empty one.
+keys_of() {
+    git -C "$root" fetch --quiet origin "refs/tags/$1:refs/tags/$1" ||
+        fail "cannot get the tag $1 from GitHub, to see which keys it has built in"
+    git -C "$root" cat-file -e "$1:$keys" 2>/dev/null || return 0
+    git -C "$root" show "$1:$keys" | public_keys
+}
+
+# Sets $built_in to the keys built into the version to sign.
+get_built_in() {
+    built_in=$(keys_of "v$version")
+    [ -n "$built_in" ] || fail "there is no public key in $keys of v$version"
 }
 
 # What signature.rs expects in the trusted comment.
@@ -67,13 +99,12 @@ signed_with() {
     return 1
 }
 
-# Checks every signature in $folder like Dictum will, with the keys built into the new version.
+# Checks every signature in $folder like Dictum will, with the keys $built_in.
 verify() {
-    built_in=$(public_keys < "$root/$keys")
-    [ -n "$built_in" ] || fail "there is no public key in $keys yet"
     for file in $files; do
         [ -f "$folder/$file" ] && [ -f "$folder/$file.minisig" ] || fail "$file or its signature is missing in $folder"
-        signed_with "$built_in" || fail "$file is not signed as Dictum $version with a key in $keys"
+        signed_with "$built_in" ||
+            fail "$file is not signed as Dictum $version with a key that v$version lists in $keys"
         echo "good signature: $file, $version"
     done
 }
@@ -84,11 +115,8 @@ verify_for_previous() {
     previous=$(gh release list --repo "$repository" --limit 50 --exclude-drafts --exclude-pre-releases \
         --json tagName --jq "[.[].tagName | select(. != \"v$version\")][0] // empty")
     [ -n "$previous" ] || return 0
-    git -C "$root" fetch --quiet origin "refs/tags/$previous:refs/tags/$previous" ||
-        fail "cannot get the tag $previous, to see which keys it has built in"
+    known=$(keys_of "$previous")
     # One without keys takes the update as it is.
-    git -C "$root" cat-file -e "$previous:$keys" 2>/dev/null || return 0
-    known=$(git -C "$root" show "$previous:$keys" | public_keys)
     [ -n "$known" ] || return 0
     for file in $files; do
         signed_with "$known" || fail "Not published: $file is signed with a key that Dictum $previous doesn't know, so
@@ -103,8 +131,9 @@ new_key() {
     key=$1
     need minisign
     [ ! -e "$key" ] && [ ! -e "$key.pub" ] || fail "$key or $key.pub already exists; not replacing it"
-    mkdir -p "$(dirname "$key")"
-    if git -C "$(dirname "$key")" rev-parse --git-dir >/dev/null 2>&1; then
+    folder=$(dirname "$key")
+    [ -d "$folder" ] || make_folder "$folder"
+    if git -C "$folder" rev-parse --git-dir >/dev/null 2>&1; then
         fail "$key would be inside a Git repository; keep the key somewhere else"
     fi
     echo "Choose a long password: with the key file and its password, anybody can sign updates."
@@ -130,8 +159,8 @@ EOF
 
 download() {
     need gh
-    [ ! -e "$folder" ] || fail "$folder already exists"
-    mkdir -p "$folder"
+    [ ! -e "$folder" ] || fail "$folder already exists; choose another folder, or delete it first"
+    make_folder "$folder"
     for file in $files; do
         gh release download "v$version" --repo "$repository" --pattern "$file" --dir "$folder"
     done
@@ -141,11 +170,14 @@ download() {
 sign() {
     key=$1
     need minisign
+    need git
     [ -f "$key" ] || fail "there is no key at $key"
     for file in $files; do
         [ -f "$folder/$file" ] || fail "$file is missing in $folder"
         echo "$(sha256 "$folder/$file")  $file"
     done
+    # Before the password: without the tag there is nothing to check the signatures with.
+    get_built_in
     echo
     echo "Your signature makes every Dictum trust these files. Sign only a release that you tagged"
     echo "yourself just now, and whose changes you know. The checksums above must be the ones that the"
@@ -163,6 +195,7 @@ publish() {
     need minisign
     need gh
     need git
+    get_built_in
     verify
     verify_for_previous
     # Exactly what was signed must be what people will download.

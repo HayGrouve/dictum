@@ -45,6 +45,19 @@ file on a second stick or on paper, and both passwords in your password manager.
 another place than the first. A secret key and its password never go to GitHub, CI, cloud storage or a
 chat, not even a private one.
 
+**Try them out.** Sign something once with each file that may have to do the job one day: the spare,
+and the copy of each key, put back from its backup into a folder of its own. That shows that the file
+is whole and that the password is the right one, while there is still time to make another key. Take
+the public key that belongs to it:
+
+```sh
+echo test > /tmp/trial.txt
+minisign -S -s /mnt/f/dictum-update-spare.key -x /tmp/trial.minisig -m /tmp/trial.txt
+minisign -V -P RW… -x /tmp/trial.minisig -m /tmp/trial.txt
+```
+
+It has to say *Signature and comment signature verified*. Delete the copies that you put back for this.
+
 Then, in a pull request, add **both public keys** to `crates/dictum/assets/update-keys.txt`, each on a
 line of its own. A test checks that they can be read.
 
@@ -67,9 +80,9 @@ With a key in the file, CI leaves each release as a draft, which neither people 
    - **The files are from that build.** On GitHub, open Actions and the CI run of the tag. It must be
      for the same commit. Its summary, and the log of the job *Publish release*, have the SHA-256
      checksums of both files. They must be the ones the next step prints before it asks you to go on.
-5. Sign and publish. Signing asks for the password once per file, and works without a network.
-   Publishing checks that the new version and the one before it accept the signatures, and that GitHub
-   has the very files you signed.
+5. Sign and publish. Signing asks for the password once per file, and checks the signatures with the
+   keys that the tag `v0.11.0` lists. Publishing checks that again, and that the version before it
+   accepts them too, and that GitHub has the very files you signed.
 
    ```sh
    scripts/release-signing.sh sign /mnt/e/dictum-update.key 0.11.0 ~/dictum-0.11.0
