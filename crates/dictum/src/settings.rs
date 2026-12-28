@@ -1198,8 +1198,10 @@ mod tests {
             let mut window = Window::open(&form);
             window.set(Field::ApiKey, Value::Text("sk-ant-new".into()));
             let changes = form.read(|f| window.get(f)).unwrap();
-            // The settings file is a folder: it can't be read or written.
-            let saved = form.save(&std::env::temp_dir(), &changes, |_| unreachable!());
+            // The settings file is a folder: it can't be read or written. (Not `temp_dir()`: that
+            // ends in a backslash on Windows, which then says that there is no such file.)
+            let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let saved = form.save(folder, &changes, |_| unreachable!());
             assert!(saved.unwrap_err().message.contains("Could not save"));
             assert_eq!(store.key().as_deref(), before);
         }
