@@ -523,8 +523,11 @@ impl Machine {
     }
 
     /// Whether `key` completes the plain hotkey while a polished dictation's keys are held: with
-    /// `ctrl+shift+win` and, to polish, `ctrl+win`, that is Shift after Ctrl and Win. A hands-free
-    /// key still down from its tap doesn't matter.
+    /// `ctrl+shift+win` and, to polish, `ctrl+win`, that is Shift after Ctrl and Win. Whatever else
+    /// is down by now doesn't matter: a stray key within [`SHORTCUT_WINDOW`] has ended the dictation
+    /// already, and one after it is ignored, like the hands-free key that is still down from its tap.
+    /// Only when the polish hotkey has a key the plain one doesn't are they two separate hotkeys, and
+    /// the first one pressed counts.
     fn completes_plain(&self, key: Key) -> bool {
         let plain = &self.hotkeys[0].1;
         let held_before = |m: &KeyMatch| self.down.iter().any(|&k| k != key && m.matches(k));
@@ -532,7 +535,7 @@ impl Machine {
             && plain.contains(key)
             && plain.satisfied_by(&self.down)
             && !plain.combo.iter().all(held_before)
-            && self.down.iter().all(|k| plain.contains(*k) || self.swallowed.contains(k))
+            && self.down.iter().all(|&k| plain.contains(k) || !self.current().contains(k))
     }
 
     /// Drops keys the platform reports as no longer held (missed key-up events, e.g. after the
@@ -1003,6 +1006,123 @@ mod tests {
         h.down(ctrl);
         assert_eq!(h.act(shift, true), Some(Action::Start(Style::Polish)));
         assert_eq!(h.act(Key::LAlt, true), Some(Action::Abort));
+    }
+
+    /// Every order of Ctrl, Shift, Win and a stray key, at every kind of pace, with both hotkeys.
+    /// What each must come to follows from the times alone.
+    #[test]
+    fn a_stray_key_does_not_change_which_hotkey_it_is() {
+        const WINDOW: u64 = SHORTCUT_WINDOW.as_millis() as u64;
+        let (ctrl, shift, win) = (Key::LCtrl, Key::LShift, Key::LMeta);
+        let strays =
+            [Key::Char('x'), Key::LAlt, Key::Tab, Key::Fn, Key::CapsLock, Key::F(5), Key::Other(173)];
+        let gaps = [0, 40, WINDOW - 1, WINDOW, WINDOW + 1, 2000];
+        let mut late_shifts = 0;
+        for stray in strays {
+            for plain_too in [true, false] {
+                let keys = if plain_too { vec![ctrl, shift, win, stray] } else { vec![ctrl, win, stray] };
+                for order in orders(&keys) {
+                    for paces in
+                        gaps.iter().flat_map(|a| gaps.iter().flat_map(move |b| gaps.map(|c| [*a, *b, c])))
+                    {
+                        let mut h = polish_within_plain();
+                        let (mut at, mut times) = (0, Vec::new());
+                        let mut style = None;
+                        for (i, &key) in order.iter().enumerate() {
+                            if i > 0 {
+                                at += paces[i - 1];
+                                h.wait(paces[i - 1]);
+                            }
+                            times.push((key, at));
+                            match h.act(key, true) {
+                                Some(Action::Start(started)) => style = Some(started),
+                                Some(Action::Abort) => style = None,
+                                None => {}
+                                other => panic!("{order:?}, {paces:?}: {other:?}"),
+                            }
+                        }
+                        // The dictation starts with the later one of Ctrl and Win.
+                        let time = |key| times.iter().position(|(k, _)| *k == key).map(|i| (i, times[i].1));
+                        let (started, since) = time(ctrl).max(time(win)).unwrap();
+                        let (pressed, stray_at) = time(stray).unwrap();
+                        let expected = if pressed < started || stray_at - since < WINDOW {
+                            // Another shortcut, and a Shift after it doesn't start a dictation.
+                            None
+                        } else if plain_too {
+                            late_shifts += usize::from(time(shift).unwrap().0 > pressed);
+                            Some(Style::Plain)
+                        } else {
+                            Some(Style::Polish)
+                        };
+                        assert_eq!(style, expected, "{order:?}, {paces:?}");
+                        // The release ends it once, stray key or not.
+                        h.wait(1000);
+                        let stops = order.iter().filter_map(|&key| h.act(key, false)).collect::<Vec<_>>();
+                        let one = if expected.is_some() { vec![Action::Stop] } else { vec![] };
+                        assert_eq!(stops, one, "{order:?}, {paces:?}");
+                    }
+                }
+            }
+        }
+        assert!(late_shifts > 0, "Ctrl+Win, a stray key, then Shift");
+    }
+
+    /// The same once it is hands-free, which only a dictation can be: even a stray key right after
+    /// the hotkey doesn't matter then.
+    #[test]
+    fn a_stray_key_does_not_matter_hands_free_either() {
+        for (tap, wait) in [(50, 50), (50, 2000), (400, 50), (400, 2000)] {
+            for space_up in [true, false] {
+                let mut h = polish_within_plain();
+                h.down(Key::LCtrl);
+                assert_eq!(h.act(Key::LMeta, true), Some(Action::Start(Style::Polish)));
+                h.wait(tap);
+                assert_eq!(h.act(Key::Space, true), Some(Action::LockHandsFree));
+                if space_up {
+                    h.up(Key::Space);
+                }
+                h.wait(wait);
+                assert_eq!(h.act(Key::Char('x'), true), None);
+                assert_eq!(h.act(Key::LShift, true), Some(Action::Start(Style::Plain)));
+            }
+        }
+    }
+
+    /// A stray key doesn't turn a dictation into a polished one, however the hotkeys are nested.
+    #[test]
+    fn a_stray_key_never_makes_a_dictation_polished() {
+        for wait in [0, 100, 299, 300, 2000] {
+            let mut h = with_polish("ctrl+win", "ctrl+shift+win");
+            h.down(Key::LCtrl);
+            assert_eq!(h.act(Key::LMeta, true), Some(Action::Start(Style::Plain)));
+            h.wait(wait);
+            let stray = h.act(Key::Char('x'), true);
+            assert_eq!(stray, (wait < 300).then_some(Action::Abort), "{wait} ms");
+            assert_eq!(h.act(Key::LShift, true), None, "{wait} ms");
+        }
+        // Two separate hotkeys: the first one pressed counts, with a stray key or without.
+        for stray in [true, false] {
+            let mut h = with_polish("ctrl+alt", "ctrl+shift");
+            h.down(Key::LCtrl);
+            assert_eq!(h.act(Key::LShift, true), Some(Action::Start(Style::Polish)));
+            h.wait(1000);
+            if stray {
+                h.down(Key::Char('x'));
+            }
+            assert_eq!(h.act(Key::LAlt, true), None);
+        }
+    }
+
+    fn orders(keys: &[Key]) -> Vec<Vec<Key>> {
+        if keys.is_empty() {
+            return vec![vec![]];
+        }
+        let with_first = |i: usize| {
+            let mut rest = keys.to_vec();
+            let first = rest.remove(i);
+            orders(&rest).into_iter().map(move |order| [vec![first], order].concat())
+        };
+        (0..keys.len()).flat_map(with_first).collect()
     }
 
     #[test]

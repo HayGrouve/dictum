@@ -8,6 +8,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod activity;
+mod api_key;
 mod config;
 mod flight;
 mod hotkey;
@@ -18,6 +19,7 @@ mod notice;
 mod pipeline;
 mod polish;
 mod settings;
+mod signature;
 mod sounds;
 mod ui;
 mod update;

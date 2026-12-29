@@ -115,17 +115,19 @@ kept in English. The normal hotkey stays exactly as it is, so you can switch bet
 
 It is off until you set it up in *Settings…* → *Polished prompts*: pick a hotkey ("Off" turns
 it off again) and paste your API key from console.anthropic.com. The key field then shows only
-the last 4 characters of the key; clear it to remove the key. The same settings, and a few more,
-are in `config.toml`:
+the last 4 characters of the key; clear it to remove the key. The key is kept in Windows Credential
+Manager or the macOS Keychain. The other settings, and a few more, are in `config.toml`:
 
 ```toml
 [polish]
 hotkey = "right_option"        # or "fn+shift", "right_cmd", "right_ctrl", …
-api_key = "sk-ant-…"           # from console.anthropic.com; or set ANTHROPIC_API_KEY
+api_key = ""                   # better in Settings…; a key put here is moved at the next start
 model = "claude-haiku-5-5"
 timeout_ms = 4000              # after this, the plain text is inserted instead
 instructions = "We use Next.js App Router, Tailwind and Convex."   # optional
 ```
+
+Instead, you can set the environment variable `ANTHROPIC_API_KEY`; it counts when no key is saved.
 
 Rewrites start while you are still talking: at every pause the text so far is sent, so when you
 release the key the result is often on its way already. The indicator is violet for a polished
@@ -139,8 +141,9 @@ One of the two hotkeys can contain the other:
 
 - `fn+shift` to polish, with `fn` as the normal one, works if you press the extra key within 300 ms.
 - `ctrl+win` to polish, with `ctrl+shift+win` as the normal one, works in any order: once Shift
-  joins, it is a normal dictation, and what you say is not sent. If you add Shift only after you have
-  spoken and paused, the text up to that pause may already have been sent; its rewrite is dropped.
+  joins, it is a normal dictation, and what you say is not sent, whatever other key you touched
+  meanwhile. If you add Shift only after you have spoken and paused, the text up to that pause may
+  already have been sent; its rewrite is dropped.
 
 With `ctrl` as the normal one and `right_ctrl` to polish, the right Ctrl polishes and the left one
 doesn't: a press means the more specific hotkey. Only the same hotkey twice (`ctrl+win` and
@@ -237,15 +240,24 @@ dictation* leaves the text on your clipboard, with the same marks. To paste fast
 Dictum copies your clipboard into memory shortly after you start talking; that copy never leaves
 the app or touches disk, and is dropped once the paste is done or the dictation is cancelled.
 
-The API key is stored as plain text in `config.toml`, in your own user folder. On macOS a new file
-is readable only by you, and saving keeps whatever permissions the file has. If the file has an
-error, the message gives the line and setting, never the contents.
+The API key is kept in Windows Credential Manager (as "Dictum: Anthropic API key") or the macOS
+Keychain, and never logged. Other programs you run can ask the system for it, too. It stays on the
+computer it was entered on: if you sync `config.toml` or have a roaming profile, enter the key once on
+each computer. A key in `config.toml` is moved at the next start: Dictum stores it, reads it back, and
+only then takes it out of the file. If the system doesn't take it (a locked Keychain, say), the key
+stays in the file and is used from there, and a message says so. Dictum 0.10 and older only look in the
+file: after going back to one, enter the key again.
+
+If `config.toml` has an error, the message gives the line and setting, never the contents. On macOS a
+new file is readable only by you, and saving keeps whatever permissions the file has.
 
 ## Updating
 
 *Check for updates* in the menu asks GitHub for the latest release; Dictum never checks on its
 own. If there is a newer version it shows the release notes and asks first. The zip is verified
-against the SHA-256 checksum GitHub publishes, the new version is swapped in next to the old one
+against the SHA-256 checksum GitHub publishes and, once signing is set up
+([docs/SIGNING.md](docs/SIGNING.md)), against the author's signature; without a valid one it is
+refused. Then the new version is swapped in next to the old one
 (rolled back if anything fails) and Dictum restarts. On Windows that replaces the exe and its
 DLLs; on macOS the whole Dictum.app. Settings, vocabulary and the speech model live elsewhere and
 are kept. Every macOS release is signed with the same key, so the permissions you granted stay.
@@ -257,6 +269,9 @@ are kept. Every macOS release is signed with the same key, so the permissions yo
 3. CI builds and tests everything, refuses to publish if the tag doesn't match `Cargo.toml`,
    signs the macOS app and creates the GitHub release with `dictum-windows-x64.zip`,
    `dictum-macos-arm64.zip` and generated notes. *Check for updates* sees it from then on.
+4. Once `crates/dictum/assets/update-keys.txt` lists a key, that release is a draft that nobody sees:
+   sign and publish it with `scripts/release-signing.sh`, on your own computer
+   ([docs/SIGNING.md](docs/SIGNING.md)).
 
 The macOS app is signed with the self-signed identity "Dictum Signing", from the
 `MACOS_SIGNING_P12` and `MACOS_SIGNING_PASSWORD` secrets (`scripts/macos-signing-cert.sh

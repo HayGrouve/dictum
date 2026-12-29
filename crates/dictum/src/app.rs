@@ -15,6 +15,7 @@ use dictum_engine::model::DownloadProblem;
 use dictum_engine::{Parakeet, Vad};
 
 use crate::activity::{self, Activity, Loading, Problem};
+use crate::api_key;
 use crate::audio::Mic;
 use crate::config::{Config, InsertMethod};
 use crate::flight::Flight;
@@ -85,7 +86,7 @@ pub fn run() -> Result<()> {
     let first_run = !paths.config_file.exists();
     // What is wrong with the settings: for the tray, and for a message.
     let mut settings_errors: Vec<(String, String)> = Vec::new();
-    let config = Config::load_or_create(&paths.config_file).unwrap_or_else(|e| {
+    let mut config = Config::load_or_create(&paths.config_file).unwrap_or_else(|e| {
         log::error!("{e:#}");
         let cause = e.root_cause();
         settings_errors.push((
@@ -94,6 +95,7 @@ pub fn run() -> Result<()> {
         ));
         Config::default()
     });
+    let key_trouble = api_key::prepare(&mut config, &paths.config_file, &platform::key_store());
     let (bindings, key_problems) = config.bindings();
     for problem in &key_problems {
         log::warn!("{problem}");
@@ -109,12 +111,17 @@ pub fn run() -> Result<()> {
         bindings.cancel
     );
     let mut polish_error = None;
+    let api_key = match &key_trouble {
+        // The first polished dictation asks the store again, in the background.
+        Some(trouble) if trouble.unread => Ok(api_key::Source::stored(Box::new(platform::key_store()))),
+        _ => api_key::Source::known(config.polish.api_key()),
+    };
     let polisher = match &bindings.polish {
         None => None,
-        Some(hotkey) => match Polisher::from_config(&config.polish, &config.vocabulary) {
-            Ok(polisher) => {
+        Some(hotkey) => match api_key {
+            Ok(api_key) => {
                 log::info!("polish hotkey: {hotkey} (model {})", config.polish.model);
-                Some(polisher)
+                Some(Polisher::claude(&config.polish, &config.vocabulary, api_key))
             }
             Err(e) => {
                 log::error!("polish hotkey {hotkey} inserts plain text: {e:#}");
@@ -134,6 +141,8 @@ pub fn run() -> Result<()> {
     if let Some((short, error)) = settings_errors.first() {
         activity.fail(Problem::Settings, short.clone());
         activity.notify(notice::settings(error));
+    } else if let Some(trouble) = &key_trouble {
+        activity.notify(notice::settings(&trouble.text));
     }
     if let Some(error) = polish_error {
         activity.fail(Problem::Polish, error);

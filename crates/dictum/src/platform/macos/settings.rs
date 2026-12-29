@@ -18,6 +18,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSNotification, NSPoint, NSRect, NSSize, NSString};
 
 use super::autostart;
+use crate::api_key;
 use crate::config::Config;
 use crate::settings::{self, Control, Field, Form, Section, Value, plain};
 
@@ -250,8 +251,24 @@ pub fn open(config_file: &Path) {
             return;
         }
     };
-    let form = Form::new(original, autostart::is_enabled());
-    let settings = build(mtm, form, config_file.to_path_buf());
+    // The Keychain may not answer at once: keep that off the main thread, too.
+    let config_file = config_file.to_path_buf();
+    crate::app::spawn("settings", move || {
+        let stored = api_key::stored(&original, &super::key_store());
+        super::main_async(move || show(original, stored, config_file));
+    });
+}
+
+fn show(original: Config, stored: Option<String>, config_file: PathBuf) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // Asked for twice meanwhile.
+    if let Some(window) = OPEN.with(|o| o.borrow().as_ref().map(|s| s.window.clone())) {
+        window.makeKeyAndOrderFront(None);
+        return;
+    }
+    let form =
+        Form::new(original, autostart::is_enabled()).with_key_store(Box::new(super::key_store()), stored);
+    let settings = build(mtm, form, config_file);
     let window = settings.window.clone();
     OPEN.with(|o| *o.borrow_mut() = Some(settings));
     refresh(None);

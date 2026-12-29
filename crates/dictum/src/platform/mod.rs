@@ -4,6 +4,8 @@
 //! this interface.
 
 mod paste;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod security_tool;
 
 #[cfg(any(windows, target_os = "macos"))]
 pub use self::paste::SnapshotTicket;

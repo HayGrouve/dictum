@@ -3,6 +3,7 @@
 
 mod autostart;
 mod clipboard;
+mod credentials;
 mod hook;
 mod indicator;
 mod input;
@@ -124,6 +125,11 @@ impl Ui {
     pub fn request_restart(&self) {
         unsafe { PostMessageW(self.hwnd(), WM_RESTART, 0, 0) };
     }
+}
+
+/// Where the API key is kept.
+pub fn key_store() -> credentials::KeyStore {
+    credentials::KeyStore
 }
 
 fn wide(s: &str) -> Vec<u16> {

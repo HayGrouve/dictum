@@ -7,6 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+use crate::api_key::{self, Store};
 use crate::config::{self, Config, InsertMethod, KeyProblem, KeySetting};
 use crate::hotkey::{self, Hotkey, Os};
 
@@ -226,13 +227,28 @@ pub struct Form {
     autostart: bool,
     /// The `microphone` setting behind each microphone entry.
     microphones: Vec<String>,
+    /// Where the API key belongs. `original` has the key itself, wherever it is.
+    key_store: Option<Box<dyn Store>>,
+    /// The API key in the file: none, unless the store failed.
+    key_in_file: String,
 }
 
 impl Form {
     pub fn new(original: Config, autostart: bool) -> Self {
         let (choices, _) = microphone_choices(&original.microphone, None);
         let microphones = choices.into_iter().map(|(_, setting)| setting).collect();
-        Self { original, autostart, microphones }
+        let key_in_file = original.polish.api_key.clone();
+        Self { original, autostart, microphones, key_store: None, key_in_file }
+    }
+
+    /// Saves a new API key in `store`, which has the key `stored` ([`api_key::stored`]). Without a
+    /// store, or while it fails, the key goes into the file.
+    pub fn with_key_store(mut self, store: Box<dyn Store>, stored: Option<String>) -> Self {
+        if let Some(key) = stored {
+            self.original.polish.api_key = key;
+        }
+        self.key_store = Some(store);
+        self
     }
 
     /// The entries of a drop-down list.
@@ -396,14 +412,47 @@ impl Form {
             })?;
             self.autostart = changes.autostart;
         }
-        let changed = config::save_changes(config_file, &self.original, &changes.config).map_err(|e| {
+        let (mut from, mut to) = (self.original.clone(), changes.config.clone());
+        let new_key = (from.polish.api_key != to.polish.api_key).then(|| to.polish.api_key.clone());
+        from.polish.api_key = self.key_in_file.clone();
+        to.polish.api_key = self.key_in_file.clone();
+        let mut stored_before = None;
+        if let Some(key) = &new_key {
+            stored_before = self.key_store.as_ref().and_then(|store| store.read().ok());
+            to.polish.api_key = self.store_key(key)?;
+        }
+        let changed = config::save_changes(config_file, &from, &to).map_err(|e| {
             log::error!("{e:#}");
+            // Nothing was saved, so not the key either.
+            if let (Some(store), Some(before)) = (&self.key_store, stored_before) {
+                let undone = before.map_or_else(|| store.delete(), |key| store.write(&key));
+                if let Err(e) = undone {
+                    log::error!("the new API key stays in {}: {e:#}", store.name());
+                }
+            }
             Problem::new(None, format!("Could not save the settings: {e:#}"))
-        })?;
+        })? || new_key.is_some();
         if changed {
             log::info!("settings saved");
         }
         Ok(changed)
+    }
+
+    /// Puts a new `key` into the store, or removes the stored one if it is empty. Returns what the
+    /// file has to hold: the key only if the store didn't take it (the next start then says so).
+    fn store_key(&self, key: &str) -> Result<String, Problem> {
+        let Some(store) = &self.key_store else { return Ok(key.to_string()) };
+        if key.is_empty() {
+            store.delete().map_err(|e| {
+                log::error!("cannot remove the API key: {e:#}");
+                let message = format!("Could not remove the API key from {}: {e:#}", store.name());
+                Problem::new(Field::ApiKey, message)
+            })?;
+        } else if let Err(e) = api_key::keep(store.as_ref(), key) {
+            log::warn!("the API key goes into the settings file; {} did not take it: {e:#}", store.name());
+            return Ok(key.to_string());
+        }
+        Ok(String::new())
     }
 }
 
@@ -596,6 +645,7 @@ pub fn parse_replacements(text: &str) -> Result<BTreeMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api_key::testing::{Fault, Memory};
 
     #[test]
     fn hotkey_round_trip() {
@@ -1070,6 +1120,91 @@ mod tests {
 
         window.set(Field::ApiKey, Value::Text("sk-ant-api***".into()));
         assert_eq!(form.read(|f| window.get(f)).unwrap_err().field, Some(Field::ApiKey));
+    }
+
+    /// Opens the window on `text`, sets the API key field and saves. Returns the outcome and the file.
+    fn save_key(name: &str, text: &str, store: &Memory, field: &str) -> (Result<bool, Problem>, String) {
+        let dir = std::env::temp_dir().join(format!("dictum-settings-key-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        let config = Config::load_or_create(&path).unwrap();
+        let stored = api_key::stored(&config, store);
+        let mut form = Form::new(config, false).with_key_store(Box::new(store.clone()), stored);
+        let mut window = Window::open(&form);
+        window.set(Field::ApiKey, Value::Text(field.into()));
+        let changes = form.read(|f| window.get(f)).unwrap();
+        let saved = form.save(&path, &changes, |_| unreachable!());
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (saved, text)
+    }
+
+    #[test]
+    fn a_new_api_key_goes_into_the_store() {
+        const EMPTY: &str = "[polish]\nhotkey = \"f14\" # mine\napi_key = \"\"\n";
+        const OLD: &str = "sk-ant-api03-old1";
+        let in_file = EMPTY.replace("\"\"", "\"sk-ant-api03-old1\"");
+        // Shown masked, and left alone if it is.
+        let store = Memory::with(OLD);
+        assert_eq!(save_key("same", EMPTY, &store, "********old1"), (Ok(false), EMPTY.into()));
+        assert_eq!(store.key().as_deref(), Some(OLD));
+        // A new one never touches the file, but asks for the restart all the same.
+        for (store, text) in
+            [(Memory::default(), EMPTY), (Memory::with(OLD), EMPTY), (Memory::default(), &in_file)]
+        {
+            assert_eq!(save_key("new", text, &store, "sk-ant-new"), (Ok(true), EMPTY.into()));
+            assert_eq!(store.key().as_deref(), Some("sk-ant-new"));
+        }
+        // Removed for good, wherever it was.
+        for (store, text) in [(Memory::with(OLD), EMPTY), (Memory::with(OLD), &in_file)] {
+            assert_eq!(save_key("remove", text, &store, ""), (Ok(true), EMPTY.into()));
+            assert_eq!(store.key(), None);
+        }
+        // No table is added for nothing.
+        let store = Memory::default();
+        assert_eq!(
+            save_key("bare", "sounds = true\n", &store, "sk-ant-new"),
+            (Ok(true), "sounds = true\n".into())
+        );
+    }
+
+    #[test]
+    fn a_store_that_fails_loses_no_key() {
+        const EMPTY: &str = "[polish]\napi_key = \"\"\n";
+        let with_key = |key: &str| EMPTY.replace("\"\"", &format!("\"{key}\""));
+        for fault in [Fault::Write, Fault::Read, Fault::Forgets, Fault::Garbles] {
+            let (saved, text) = save_key("fails", EMPTY, &Memory::failing(fault), "sk-ant-new");
+            assert_eq!((saved, text), (Ok(true), with_key("sk-ant-new")), "{fault:?}");
+        }
+        // One that can't be read is not removed by saving something else.
+        let store = Memory::with("sk-ant-old");
+        store.fault.set(Fault::Read);
+        assert_eq!(save_key("unread", EMPTY, &store, ""), (Ok(false), EMPTY.into()));
+        assert_eq!(store.key().as_deref(), Some("sk-ant-old"));
+        // Whoever removes a key must know if it is still there.
+        let store = Memory::with("sk-ant-api03-old1");
+        store.fault.set(Fault::Delete);
+        let (saved, text) = save_key("undeleted", EMPTY, &store, "");
+        assert_eq!((saved.unwrap_err().field, text.as_str()), (Some(Field::ApiKey), EMPTY));
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_stored_key_alone() {
+        for before in [None, Some("sk-ant-api03-old1")] {
+            let store = before.map_or_else(Memory::default, Memory::with);
+            let stored = api_key::stored(&sample(), &store);
+            let mut form = Form::new(sample(), false).with_key_store(Box::new(store.clone()), stored);
+            let mut window = Window::open(&form);
+            window.set(Field::ApiKey, Value::Text("sk-ant-new".into()));
+            let changes = form.read(|f| window.get(f)).unwrap();
+            // The settings file is a folder: it can't be read or written. (Not `temp_dir()`: that
+            // ends in a backslash on Windows, which then says that there is no such file.)
+            let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let saved = form.save(folder, &changes, |_| unreachable!());
+            assert!(saved.unwrap_err().message.contains("Could not save"));
+            assert_eq!(store.key().as_deref(), before);
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 use serde_json::{Value, json};
 
+use crate::api_key;
 use crate::config::PolishConfig;
 
 const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
@@ -112,19 +113,15 @@ impl Polisher {
         Arc::new(Self { rewrite, timeout, last_activity: Arc::new(Mutex::new(None)) })
     }
 
-    /// The Claude-backed polisher, or why there can't be one.
-    pub fn from_config(config: &PolishConfig, vocabulary: &[String]) -> Result<Arc<Self>> {
-        let api_key = config.api_key().context("no API key: set `polish.api_key` or ANTHROPIC_API_KEY")?;
-        if api_key.starts_with(crate::config::KEY_ID_PREFIX) {
-            bail!("the API key is a key ID, not a key (it should start with “sk-ant-”)");
-        }
+    /// The Claude-backed polisher.
+    pub fn claude(config: &PolishConfig, vocabulary: &[String], api_key: api_key::Source) -> Arc<Self> {
         let claude = Claude {
             agent: dictum_engine::model::agent(),
             api_key,
             model: config.model.trim().to_string(),
             system: system_prompt(vocabulary, &config.instructions),
         };
-        Ok(Self::new(Arc::new(claude), Duration::from_millis(config.timeout_ms)))
+        Self::new(Arc::new(claude), Duration::from_millis(config.timeout_ms))
     }
 
     /// How long after the release the result is waited for.
@@ -303,13 +300,14 @@ fn system_prompt(vocabulary: &[String], extra: &str) -> String {
 /// The Messages API, called directly (there is no official Rust SDK).
 struct Claude {
     agent: ureq::Agent,
-    api_key: String,
+    api_key: api_key::Source,
     model: String,
     system: String,
 }
 
 impl Rewrite for Claude {
     fn rewrite(&self, text: &str) -> Result<String> {
+        let api_key = self.api_key.get()?;
         let body = request_body(&self.model, &self.system, text);
         let mut response = self
             .agent
@@ -318,7 +316,7 @@ impl Rewrite for Claude {
             .timeout_global(Some(REQUEST_TIMEOUT))
             .http_status_as_error(false)
             .build()
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", &api_key)
             .header("anthropic-version", API_VERSION)
             .header("content-type", "application/json")
             .send(body.to_string())
@@ -334,6 +332,7 @@ impl Rewrite for Claude {
     }
 
     fn warm(&self) -> Result<()> {
+        let api_key = self.api_key.get()?;
         let mut response = self
             .agent
             .get(WARM_URL)
@@ -341,7 +340,7 @@ impl Rewrite for Claude {
             .timeout_global(Some(REQUEST_TIMEOUT))
             .http_status_as_error(false)
             .build()
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", &api_key)
             .header("anthropic-version", API_VERSION)
             .call()
             .context("request to the Anthropic API failed")?;
@@ -518,13 +517,6 @@ mod tests {
     }
 
     #[test]
-    fn a_key_id_is_not_a_key() {
-        let config = PolishConfig { api_key: "apikey_01Rj2N8SVvo6BePZj99NhmiT".into(), ..Default::default() };
-        let error = Polisher::from_config(&config, &[]).err().unwrap().to_string();
-        assert!(error.contains("key ID"), "{error}");
-    }
-
-    #[test]
     fn haiku_runs_without_thinking() {
         let body = request_body("claude-haiku-5-5", "sys", "make it blue");
         assert_eq!(body["thinking"]["type"], "disabled");
@@ -581,7 +573,10 @@ mod tests {
     fn live_rewrites() {
         let config = PolishConfig::default();
         let vocabulary = ["shadcn", "Convex", "Clerk", "TanStack Query", "Next.js"].map(String::from);
-        let polisher = Polisher::from_config(&config, &vocabulary).expect("ANTHROPIC_API_KEY");
+        let polisher = {
+            let key = api_key::Source::known(config.api_key()).expect("ANTHROPIC_API_KEY");
+            Polisher::claude(&config, &vocabulary, key)
+        };
         for (heading, input) in eval_cases() {
             let started = Instant::now();
             let result = polisher.start(input.clone()).wait();
